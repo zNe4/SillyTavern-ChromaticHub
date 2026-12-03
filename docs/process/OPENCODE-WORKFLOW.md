@@ -1,8 +1,10 @@
 # OpenCode workflow — ChromaticHub (historical trial)
 
-**Status: archived as an implementation workflow on 2026-10-28.** OpenCode / GLM 5.3 was used for the H01-B3-B synthetic-only milestone but is no longer the active coding implementer due to weekly token cost. The active workflow is [Antigravity](ANTIGRAVITY-WORKFLOW.md) and current instructions are in [AGENTS.md](../../AGENTS.md). This document preserves historical trial controls and test receipts; it is **not** authorization to start new OpenCode missions or native card writes.
+**Superseded.** Use the [engineering workflow](../WORKFLOW.md) and [repository instructions](../../AGENTS.md) for current assignments.
 
-**References:** [repository rules](../../AGENTS.md) · [project status](../STATUS.md) · [OpenCode V2 agents](https://opencode.ai/v2/docs/agents) · [OpenCode V2 permissions](https://opencode.ai/v2/docs/permissions). The [Antigravity workflow](ANTIGRAVITY-WORKFLOW.md) is now active.
+OpenCode / GLM 5.3 was used for the H01-B3-B synthetic-only milestone. The trial ended on 2026-10-28 due to weekly token cost. The [Antigravity workflow](ANTIGRAVITY-WORKFLOW.md) then became active and is now also superseded. The controls and test receipts below describe the historical trial.
+
+See the [project status](../STATUS.md) for current evidence. The trial referenced the [OpenCode V2 agents documentation](https://opencode.ai/v2/docs/agents) and [OpenCode V2 permissions documentation](https://opencode.ai/v2/docs/permissions).
 
 ## Responsibility and scope
 

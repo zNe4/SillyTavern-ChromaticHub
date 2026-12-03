@@ -1,8 +1,10 @@
 # Antigravity CLI workflow — ChromaticHub
 
-**Status:** active coding-implementer workflow as of **2026-10-28**; guidance, not authorization for an implementation or native write.  
-**Official sources:** [CLI best practices](https://antigravity.google/docs/cli/best-practices) · [Rules](https://antigravity.google/docs/rules/) · [Permissions](https://antigravity.google/docs/permissions/).  
-**Authority:** repository [AGENTS.md](../../AGENTS.md) · current [STATUS.md](../STATUS.md).
+**Superseded on 2026-12-03.** Use the [engineering workflow](../WORKFLOW.md) and [repository instructions](../../AGENTS.md) for current assignments.
+
+This guide records the Antigravity workflow active on 2026-10-28. The gates, role assignments and milestone references below describe that historical workflow. See the [project status](../STATUS.md) for current evidence.
+
+Historical CLI references include [best practices](https://antigravity.google/docs/cli/best-practices), [rules](https://antigravity.google/docs/rules/) and [permissions](https://antigravity.google/docs/permissions/).
 
 ## Small, focused setup
 

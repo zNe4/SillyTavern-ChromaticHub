@@ -1,8 +1,8 @@
 # SillyTavern-ChromaticHub
 
-**ChromaticHub** is a planned identity service for SillyTavern roleplay extensions. A narrator, simulator, or ordinary character card may define multiple individually addressable characters, even when they share the same display name.
+**ChromaticHub** is a card-scoped character identity registry and minimal identity API for SillyTavern. A narrator, simulator, or ordinary character card may define multiple individually addressable characters, even when they share the same display name.
 
-**Status (2026-10-26/27): research and architecture, not a released extension.** H00 source investigation and owner-native card-storage tests support a **card-scoped registry**. H01's schema, API and safe-write contract remain to be designed; no production code or Antigravity implementation assignment is authorized by these documents.
+**Status.** G5 owner-native acceptance covers disposable read-only HTTP integration only. HTTP is opt-in and the server plugin hardcodes native writes disabled. G6 remains suspended. See [project status](docs/STATUS.md) and the [G5 acceptance record](docs/acceptance/H01-B3-D2-D-G5-native-read-only-acceptance.md).
 
 ## Core idea
 
@@ -17,19 +17,11 @@
 - [ADR-001: Card-scoped character identity](docs/decisions/ADR-001-card-scoped-identity.md) — accepted direction and implementation constraints.
 - [H00 source investigation](docs/research/H00-source-investigation.md) — pinned SillyTavern source findings; older global-registry exploration and why it was superseded.
 - [H00-C native acceptance record](docs/acceptance/H00-C-card-registry-acceptance.md) — test sequence, exact fingerprints, evidence level and outstanding receipts.
-- [Project status](docs/STATUS.md) — gates and the next H01 design mission.
+- [H01-A identity contract](docs/design/H01-A-identity-contract-v0.1.md) — installed-card ownership, validation, and persistence constraints.
 
 ## Coding-agent workflow
 
-- [Root AGENTS.md](AGENTS.md) — always-on repository instructions for Antigravity and other coding agents.
-- [Antigravity CLI workflow](docs/process/ANTIGRAVITY-WORKFLOW.md) — official-best-practices adaptation and H01-B0 plan-only kickoff.
-
-## Workflow
-
-**ChatGPT:** research, architecture, task specification, documentation, independent review. **Antigravity:** bounded implementation and implementation tests only after an approved mission. **Project owner:** native testing and authorization of repository commits, pushes, merges and releases.
+- [Root AGENTS.md](AGENTS.md) gives the repository instructions.
+- [Engineering workflow](docs/WORKFLOW.md) defines assignment scope, local Git work, independent review and owner acceptance.
 
 The H00 tests used an isolated localhost SillyTavern instance with disposable cards and **no provider generation**. Do not use the research probe namespace in production.
-
-## Next milestone
-
-**H01-A — identity schema and API design**, including explicit installed-card ownership, full-card hydration, validation, safe writes, concurrency limitations, and chat-local promotion. See [STATUS](docs/STATUS.md).
