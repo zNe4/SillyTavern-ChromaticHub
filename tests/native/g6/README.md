@@ -1,0 +1,88 @@
+# G6 owner-native read-only runbook
+
+The [G6 isolation decision](../../../docs/design/G6-isolation.md) defines the boundary. This candidate needs independent review before the owner authorizes preparation or execution against an exact commit, tree and input receipt. The commands below are for the later authorized owner stages.
+
+## Prepare a fresh stage
+
+1. In the actual ChromaticHub repository, record the independently reviewed commit and tree. Verify both with `git rev-parse "$reviewed_commit^{commit}" "$reviewed_commit^{tree}"` and compare them with the review. Export `tests/native/g6` from that commit into a new private directory outside the ST stage if the working copy differs. Pin the exact scripts using `git show "$reviewed_commit:tests/native/g6/launcher.py" | sha256sum` and the equivalent for `supervisor.py`. Check both files against those independent pins before invoking them.
+2. Record the kernel, user namespace settings, relevant mount layout, free RAM/disk, and package versions. The reviewed profile targets Arch with Bubblewrap 0.13.1, Python 3.14.10 and Node v24.22.3. Record `sha256sum /usr/bin/bwrap /usr/bin/python3 /usr/bin/node` and the versions of npm, Git and the three executables. Confirm `/bin`, `/lib` and `/lib64` resolve into `/usr`; inspect the ELF interpreter paths and normal system libraries. Treat version, binary hash or runtime assumption drift as a review stop.
+3. Use a private, fresh run directory at the canonical location below. Keep the staged tree quiescent from manifest generation through the end of verification. Keep the acquisition Git repository, logs, canary and manifest outside `st`. Select unique run IDs and evidence names. Complete the sequence in zsh only after adding the approved `reviewed_commit` and `launcher` variables. The launcher path names the independently pinned script.
+
+```zsh
+setopt ERR_EXIT PIPE_FAIL NO_CLOBBER
+umask 077
+repo="$HOME/Desktop/Utils/chromatic-hub"
+st_commit=06bde939fb1e9c4c8d8641d810f0a916b5bce127
+st_tree=9218207b1e3bfe78224afe10e71ece3b8e79f572
+inputs="$HOME/.local/state/chromatic-hub/g6-inputs"
+mkdir -p -- "$inputs"
+test "$(realpath -- "$inputs")" = "$inputs"
+prep=$(mktemp -d "$inputs/g6-XXXXXXXX")
+stage="$prep/st"
+mkdir -- "$stage" "$prep/upstream" "$prep/npm-home" "$prep/npm-cache"
+
+stgit() {
+  env -i PATH=/usr/bin HOME="$prep/npm-home" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git "$@"
+}
+stgit -C "$prep/upstream" init -q
+stgit -C "$prep/upstream" fetch --depth=1 https://github.com/SillyTavern/SillyTavern.git "$st_commit"
+test "$(stgit -C "$prep/upstream" rev-parse FETCH_HEAD)" = "$st_commit"
+test "$(stgit -C "$prep/upstream" rev-parse 'FETCH_HEAD^{tree}')" = "$st_tree"
+stgit -C "$prep/upstream" read-tree "$st_commit"
+stgit -C "$prep/upstream" checkout-index --all --prefix="$stage/"
+sha256sum "$stage/.npmrc" "$stage/package-lock.json" "$stage/server.js"
+```
+
+Compare the three file hashes against the constants in the reviewed launcher before installation. The pinned upstream `.npmrc` sets `ignore-scripts=true` and other package acquisition controls. Review the pinned dependency inputs, then run this separately authorized preparation command with a clean environment, no user/global npm config and the untouched lockfile. The npm version must support the reviewed project's configuration. Record installation output privately, and stop on unsupported configuration, an install failure or unexpected changes.
+
+```zsh
+(
+  cd -- "$stage"
+  env -i HOME="$prep/npm-home" PATH=/usr/bin \
+    npm ci --userconfig=/dev/null --globalconfig=/dev/null --cache="$prep/npm-cache" \
+    --no-audit --no-fund
+) > "$prep/npm.log" 2>&1
+stgit --git-dir="$prep/upstream/.git" --work-tree="$stage" \
+  diff --no-ext-diff --no-textconv --exit-code "$st_commit" --
+stgit --git-dir="$prep/upstream/.git" --work-tree="$stage" \
+  status --short --untracked-files=normal --ignored=matching
+
+mkdir -- "$stage/plugins/chromatic-hub"
+git -C "$repo" archive "$reviewed_commit" index.mjs src > "$prep/plugin.tar"
+tar -xf "$prep/plugin.tar" -C "$stage/plugins/chromatic-hub"
+(
+  cd -- "$stage/plugins/chromatic-hub"
+  sha256sum index.mjs src/*.mjs
+)
+```
+
+Review the staged tree. The upstream `data/.gitkeep` is an empty tracked placeholder. The shipping plugin is the sole added plugin. The only expected dependency additions are npm-generated files under `node_modules`, including its internal lock metadata and relative `.bin` links. Document the actual additions and symlinks. Stop if the stage contains credentials, local configuration, actual ST data, browser state, Git metadata, unsafe links, special files or nested mounts. Preserve the Git tree and lock verification, acquisition and install commands, runtime and plugin hashes, dependency notes and limitations in the owner preparation receipt.
+
+```zsh
+head -c 32 /dev/urandom > "$prep/boundary-canary.txt"
+env -i HOME="$HOME" PATH=/usr/bin /usr/bin/python3 -I -B "$launcher" \
+  --manifest --stage "$stage" > "$prep/manifest.json"
+sha256sum "$prep/manifest.json" "$prep/boundary-canary.txt"
+```
+
+Record those digests independently in the receipt. The canary is synthetic and is a sibling of the stage, outside the mounted source. The manifest covers all staged entries, regular-file hashes, modes and literal safe relative symlink targets. Its digest must come from the receipt at launch. The separately verified upstream Git tree, tracked-file check and pinned lock establish source provenance.
+
+## Execute the read-only suite
+
+After separate owner authorization, use the preparation receipt for every digest below. Recheck the candidate commit, tree, launcher and supervisor hashes, and keep the evidence destination private. Select a fresh output name for each attempt, with no-clobber still set. Placeholders are variables to set from the receipt.
+
+```zsh
+env -i HOME="$HOME" PATH=/usr/bin /usr/bin/python3 -I -B "$launcher" \
+  --run-read-only --stage "$stage" \
+  --manifest-sha256 "$manifest_sha" --canary-sha256 "$canary_sha" \
+  --supervisor-sha256 "$supervisor_sha" --bwrap-sha256 "$bwrap_sha" \
+  --python-sha256 "$python_sha" --node-sha256 "$node_sha" \
+  > "$prep/read-only.json" 2> "$prep/read-only.diagnostics"
+```
+
+Require exit 0 and `PASS` with the boundary observations, all three HTTP cases, both integrity audits, and normal shutdown and port release. The supervisor checks six namespace IDs, the fixed mount topology, the source and canary probes, loopback, credentials and inherited streams before Node starts. It runs disabled and enabled single-user cases, then an enabled multi-user case with the pinned ST default account and standard login and CSRF middleware. ST skips default content seeding so each character directory contains only its fixed, equivalent 68-byte synthetic PNG. Record observed runtime, filesystem and lifecycle behavior for this run, including temporary files and any startup write constraint. For the original evidence, see the [G5 acceptance record](../../../docs/acceptance/H01-B3-D2-D-G5-native-read-only-acceptance.md).
+
+The process deadline is 15 minutes, with up to five minutes per startup and 10 seconds per HTTP request. Each normal ST shutdown gets 15 seconds before forced termination. The private mount ceilings are 2 GiB for `/work` and 512 MiB for `/tmp`. The launcher and supervisor drain output with bounded retention and emit only structured observations and fixed diagnostics. Manual interruption ends this attempt. The launcher terminates its Bubblewrap monitor and checks closure of the reaper's lifetime pipe and the capture pipes. On any failure or interruption, retain the evidence and verify the exact launched run has exited before considering another attempt. Never kill unrelated processes or widen the profile to make startup pass. Record missing or incomplete cleanup evidence explicitly.
+
+Preserve the stage and receipts pending owner assessment. Any cleanup is limited to explicitly selected disposable paths after owner approval. Keep the archive, recovery ZIP, patch and original evidence. Tmpfs supports child restarts within one sandbox. G6-W, power-loss durability, write activation and publication have separate gates.
