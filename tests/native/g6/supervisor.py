@@ -79,24 +79,32 @@ def identity(path):
 
 
 def assess_mounts(lines):
+    dev_paths = {"/dev/" + name for name in DEVICES}
+    slave_paths = {"/usr", "/st"} | dev_paths
     mounts = {}
     for line in lines.splitlines():
         before, after = line.split(" - ", 1)
         fields = before.split()
         device, root, path, options = fields[2:6]
         fs, _, super_options = after.split()
-        require(path not in mounts and not any(
-            field.startswith(("shared:", "master:", "propagate_from:")) for field in fields[6:]),
-            "stacked or propagating mount")
-        mounts[path] = (device, root, fs, set(options.split(",")), set(super_options.split(",")))
+        require(path not in mounts, "stacked mount")
+        propagation = [
+            field for field in fields[6:]
+            if field == "unbindable" or field.startswith(("shared:", "master:", "propagate_from:"))
+        ]
+        require(not propagation or (
+            path in slave_paths
+            and all(field.startswith(("master:", "propagate_from:")) for field in propagation)
+            and any(field.startswith("master:") for field in propagation)
+        ), "unexpected mount propagation")
+        mounts[path] = (device, root, fs, set(options.split(",")), set(super_options.split(",")), propagation)
 
     base = {"/", "/usr", "/st", "/supervisor.py", "/work", "/tmp", "/proc", "/dev", "/dev/pts"}
-    dev_paths = {"/dev/" + name for name in DEVICES}
     require(base | dev_paths <= mounts.keys() <= base | dev_paths | set(PROC_COVERS),
             "unexpected or missing sandbox mount")
 
     def check(path, flags, fs=None, root=None):
-        _, mount_root, kind, options, _ = mounts[path]
+        _, mount_root, kind, options, _, _ = mounts[path]
         require(flags <= options and (fs is None or fs == kind) and (root is None or root == mount_root),
                 f"unexpected mount properties at {path}")
 
@@ -118,7 +126,8 @@ def assess_mounts(lines):
         require(size in mounts[path][4], f"unexpected tmpfs size at {path}")
     require(len({mounts[p][0] for p in ("/", "/work", "/tmp", "/dev")}) == 4,
             "disposable filesystems are not distinct")
-    return {path: {"fs": item[2], "options": sorted(item[3])} for path, item in sorted(mounts.items())}
+    return {path: {"fs": fs, "options": sorted(options), "propagation": propagation}
+            for path, (_, _, fs, options, _, propagation) in sorted(mounts.items())}
 
 
 def process_scope():
@@ -228,7 +237,8 @@ def check_boundary(probe):
     namespaces = {name: os.readlink(f"/proc/self/ns/{name}") for name in NAMESPACES}
     require(all(value != probe["namespaces"][name] for name, value in namespaces.items()),
             "host namespace carried into sandbox")
-    require(dict(os.environ) == ENV, "sandbox environment differs from fixed allowlist")
+    # Bubblewrap sets PWD after applying --clearenv and --setenv.
+    require(dict(os.environ) == (ENV | {"PWD": "/work"}), "sandbox environment differs from fixed allowlist")
     process_scope()
     check_descriptors()
     check_privileges()

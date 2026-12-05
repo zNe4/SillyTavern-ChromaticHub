@@ -1,6 +1,14 @@
 # G6 owner-native read-only runbook
 
-The [G6 isolation decision](../../../docs/design/G6-isolation.md) defines the boundary. This candidate needs independent review before the owner authorizes preparation or execution against an exact commit, tree and input receipt. The commands below are for the later authorized owner stages.
+This candidate needs independent review before the owner authorizes preparation or execution against an exact commit, tree and input receipt. See the [G6 isolation decision](../../../docs/design/G6-isolation.md).
+
+## Offline verification
+
+Run the Python tests from the ChromaticHub repository root. They use synthetic observations and fixtures and require only the Python standard library.
+
+```zsh
+python3 -B -m unittest discover -s tests/native/g6 -v
+```
 
 ## Prepare a fresh stage
 
@@ -72,6 +80,8 @@ Record those digests independently in the receipt. The canary is synthetic and i
 
 After separate owner authorization, use the preparation receipt for every digest below. Recheck the candidate commit, tree, launcher and supervisor hashes, and keep the evidence destination private. Select a fresh output name for each attempt, with no-clobber still set. Placeholders are variables to set from the receipt.
 
+Keep source contents and relevant host mount topology quiescent throughout execution. Do not mount or unmount beneath the exposed source trees, perform system updates affecting them or modify the stage during the run. The `/usr`, `/st` and six device-node binds can receive host mount events. The startup inspection records the topology and propagation fields it sees at that moment. It provides no protection against subsequent arbitrary host mount changes.
+
 ```zsh
 env -i HOME="$HOME" PATH=/usr/bin /usr/bin/python3 -I -B "$launcher" \
   --run-read-only --stage "$stage" \
@@ -81,7 +91,7 @@ env -i HOME="$HOME" PATH=/usr/bin /usr/bin/python3 -I -B "$launcher" \
   > "$prep/read-only.json" 2> "$prep/read-only.diagnostics"
 ```
 
-Require exit 0 and `PASS` with the boundary observations, all three HTTP cases, both integrity audits, and normal shutdown and port release. The supervisor checks six namespace IDs, the fixed mount topology, the source and canary probes, loopback, credentials and inherited streams before Node starts. It runs disabled and enabled single-user cases, then an enabled multi-user case with the pinned ST default account and standard login and CSRF middleware. ST skips default content seeding so each character directory contains only its fixed, equivalent 68-byte synthetic PNG. Record observed runtime, filesystem and lifecycle behavior for this run, including temporary files and any startup write constraint. For the original evidence, see the [G5 acceptance record](../../../docs/acceptance/H01-B3-D2-D-G5-native-read-only-acceptance.md).
+Require exit 0 and `PASS` with the boundary observations, all three HTTP cases, both integrity audits, and normal shutdown and port release. The supervisor checks six namespace IDs, the exact environment including `PWD=/work`, the fixed mount topology, the source and canary probes, loopback, credentials and inherited streams before Node starts. The `canaryInaccessible` result records that the canary path failed to resolve inside the sandbox with `ENOENT` or `ENOTDIR`. A permission-denied result fails the check. The supervisor runs disabled and enabled single-user cases, then an enabled multi-user case with the pinned ST default account and standard login and CSRF middleware. ST skips default content seeding so each character directory contains only its fixed, equivalent 68-byte synthetic PNG. Record observed runtime, filesystem and lifecycle behavior for this run, including temporary files and any startup write constraint. For the original evidence, see the [G5 acceptance record](../../../docs/acceptance/H01-B3-D2-D-G5-native-read-only-acceptance.md).
 
 The process deadline is 15 minutes, with up to five minutes per startup and 10 seconds per HTTP request. Each normal ST shutdown gets 15 seconds before forced termination. The private mount ceilings are 2 GiB for `/work` and 512 MiB for `/tmp`. The launcher and supervisor drain output with bounded retention and emit only structured observations and fixed diagnostics. Manual interruption ends this attempt. The launcher terminates its Bubblewrap monitor and checks closure of the reaper's lifetime pipe and the capture pipes. On any failure or interruption, retain the evidence and verify the exact launched run has exited before considering another attempt. Never kill unrelated processes or widen the profile to make startup pass. Record missing or incomplete cleanup evidence explicitly.
 
