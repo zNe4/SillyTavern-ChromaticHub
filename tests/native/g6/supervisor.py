@@ -9,6 +9,7 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import stat
@@ -52,10 +53,55 @@ STARTUP_SECONDS = 300
 REQUEST_SECONDS = 10
 STOP_SECONDS = 15
 LOG_LIMIT = 8 * 1024**2
+LOG_MARKERS = (
+    b"erofs",
+    b"read-only file system",
+    b"eacces",
+    b"enospc",
+    b"plugin loading failed",
+    b"a critical error has occurred",
+    b"uncaught exception",
+)
+SCAN_TAIL_LIMIT = 64
+DIAG_HEAD_LIMIT = 1536
+DIAG_TAIL_LIMIT = 2048
+DIAG_MATCH_BEFORE = 512
+DIAG_MATCH_AFTER = 2048
+DIAG_HEAD_JSON_LIMIT = 3072
+DIAG_MATCH_JSON_LIMIT = 5120
+DIAG_TAIL_JSON_LIMIT = 4096
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+PEM_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@\"'<>`]+@)")
+HEADER_SECRET_RE = re.compile(
+    r"(?im)(?<![A-Za-z0-9_.-])(['\"]?(?:authorization|proxy-authorization|cookie|set-cookie|x-csrf-token|x-api-key)['\"]?\s*:\s*)[^\r\n]+"
+)
+AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+SESSION_COOKIE_RE = re.compile(r"(?i)\b(session-[0-9a-f]{8}(?:\.sig)?)\s*=\s*[^\s;,\"'}\])]+")
+SENSITIVE_KEY = (
+    r"(?:sillytavern_)?"
+    r"(?:cookie[-_]?secret|csrf[-_]?(?:secret|token)|session[-_]?(?:secret|token|id)"
+    r"|api[-_]?key(?:_[a-z0-9_]+)?|access[-_]?(?:key|token)|refresh[-_]?token"
+    r"|auth[-_]?token|private[-_]?key|key[-_]?passphrase|passphrase"
+    r"|password|passwd|secret(?:[-_]?key)?|token|salt)"
+)
+KV_SECRET_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_.-])(['\"]?{SENSITIVE_KEY}['\"]?\s*[:=]\s*)"
+    r"(?:\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\r\n}\])]+)"
+)
+TOKEN_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
 
 
 class CheckFailed(Exception):
-    """Fixed diagnostic with no request or workload log data."""
+    """Fixed diagnostic with optional bounded structured failure metadata."""
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 def require(condition, message):
@@ -318,34 +364,220 @@ def raise_error(error):
     raise error
 
 
+def sanitize_excerpt(raw_bytes):
+    """Decode startup bytes, strip terminal escapes/control chars, and redact sensitive values."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    text = ANSI_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = CONTROL_RE.sub(" ", text)
+    text = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = URL_CREDS_RE.sub(r"\1[REDACTED]@", text)
+    text = HEADER_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", text)
+    text = SESSION_COOKIE_RE.sub(r"\1=[REDACTED]", text)
+    text = KV_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = TOKEN_PREFIX_RE.sub("[REDACTED]", text)
+    return text
+
+
+def trim_for_json(text, max_json_bytes, *, keep_tail=False):
+    """Bound text so json.dumps(text) fits within max_json_bytes ASCII bytes."""
+    if len(json.dumps(text).encode("ascii")) <= max_json_bytes:
+        return text, False
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = text[len(text) - mid:] if keep_tail else text[:mid]
+        if len(json.dumps(candidate).encode("ascii")) <= max_json_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[len(text) - lo:] if keep_tail else text[:lo]), True
+
+
+def covers_stream(total, intervals):
+    if total == 0:
+        return True
+    covered = 0
+    for start, end in sorted(intervals):
+        if start > covered:
+            return False
+        if end > covered:
+            covered = end
+    return covered >= total
+
+
 class ServerLog:
-    """Drain continuously and retain only byte counts and safe failure classifications."""
+    """Drain continuously with fixed-budget startup diagnostics and fail-closed limits."""
 
     def __init__(self, pipe):
         self.pipe = pipe
+        self._fd = pipe.fileno()
+        self._lock = threading.Lock()
         self.length = 0
         self.failure = None
+        self.log_limit_exceeded = False
+        self.pipe_error = False
+        self.matched_marker = None
+        self.matched_offset = None
+        self._capture_open = True
+        self._startup_capture_stopped = False
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._pre_match = bytearray()
+        self._match_context = bytearray()
+        self._match_context_start = None
+        self._match_after_remaining = 0
+        self._scan_tail = b""
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
-    def read(self):
-        markers = (b"erofs", b"read-only file system", b"eacces", b"enospc",
-                   b"plugin loading failed", b"a critical error has occurred", b"uncaught exception")
-        tail = b""
-        try:
-            while block := os.read(self.pipe.fileno(), 8192):
-                self.length += len(block)
-                contents = tail + block.lower()
-                tail = contents[-64:]
-                if self.length > LOG_LIMIT:
-                    self.failure = "SillyTavern log limit exceeded"
-                elif any(marker in contents for marker in markers):
+    def _consume(self, block):
+        with self._lock:
+            block_start = self.length
+            self.length += len(block)
+            if self.length > LOG_LIMIT:
+                self.log_limit_exceeded = True
+                self.failure = "SillyTavern log limit exceeded"
+
+            prev_scan_len = len(self._scan_tail)
+            scan = self._scan_tail + block.lower()
+            self._scan_tail = scan[-SCAN_TAIL_LIMIT:]
+
+            best_pos = None
+            best_marker = None
+            for marker in LOG_MARKERS:
+                pos = scan.find(marker)
+                if pos != -1 and (best_pos is None or pos < best_pos):
+                    best_pos = pos
+                    best_marker = marker
+
+            first_match = best_marker is not None and self.matched_marker is None
+            if best_marker is not None:
+                if self.failure is None:
                     self.failure = "SillyTavern reported a startup, plugin or filesystem error"
+                if first_match:
+                    self.matched_marker = best_marker.decode("ascii")
+                    self.matched_offset = block_start - prev_scan_len + best_pos
+
+            if not self._capture_open:
+                return
+
+            if len(self._head) < DIAG_HEAD_LIMIT:
+                self._head.extend(block[:DIAG_HEAD_LIMIT - len(self._head)])
+
+            if len(block) >= DIAG_TAIL_LIMIT:
+                self._tail[:] = block[-DIAG_TAIL_LIMIT:]
+            else:
+                self._tail.extend(block)
+                if len(self._tail) > DIAG_TAIL_LIMIT:
+                    del self._tail[:-DIAG_TAIL_LIMIT]
+
+            if first_match:
+                combined = bytes(self._pre_match) + block
+                combined_start = block_start - len(self._pre_match)
+                rel_pos = self.matched_offset - combined_start
+                ctx_start = max(0, rel_pos - DIAG_MATCH_BEFORE)
+                ctx_end = min(len(combined), rel_pos + DIAG_MATCH_AFTER)
+                self._match_context[:] = combined[ctx_start:ctx_end]
+                self._match_context_start = combined_start + ctx_start
+                self._match_after_remaining = max(0, DIAG_MATCH_AFTER - (ctx_end - rel_pos))
+                self._pre_match.clear()
+            elif self.matched_marker is None:
+                pre_limit = DIAG_MATCH_BEFORE + SCAN_TAIL_LIMIT
+                if len(block) >= pre_limit:
+                    self._pre_match[:] = block[-pre_limit:]
+                else:
+                    self._pre_match.extend(block)
+                    if len(self._pre_match) > pre_limit:
+                        del self._pre_match[:-pre_limit]
+            elif self._match_after_remaining > 0:
+                take = min(len(block), self._match_after_remaining)
+                self._match_context.extend(block[:take])
+                self._match_after_remaining -= take
+
+    def read(self):
+        try:
+            while block := os.read(self._fd, 8192):
+                self._consume(block)
         except OSError:
-            self.failure = "SillyTavern log pipe failed"
+            with self._lock:
+                self.pipe_error = True
+                if self.failure is None:
+                    self.failure = "SillyTavern log pipe failed"
+
+    def stop_startup_capture(self):
+        """Stop retaining startup text before HTTP requests begin."""
+        with self._lock:
+            if self.failure is not None:
+                return
+            self._capture_open = False
+            self._startup_capture_stopped = True
+            self._head.clear()
+            self._tail.clear()
+            self._pre_match.clear()
+            self._match_context.clear()
+            self._match_context_start = None
+            self._match_after_remaining = 0
+
+    def current_failure(self):
+        with self._lock:
+            return self.failure
 
     def check(self):
-        require(self.failure is None, self.failure)
+        failure = self.current_failure()
+        require(failure is None, failure)
+
+    def diagnostics(self):
+        with self._lock:
+            total = self.length
+            raw_head = bytes(self._head)
+            raw_tail = bytes(self._tail)
+            raw_match = bytes(self._match_context) if self._match_context_start is not None else None
+            match_start = self._match_context_start
+            matched_marker = self.matched_marker
+            matched_offset = self.matched_offset
+            log_limit_exceeded = self.log_limit_exceeded
+            pipe_error = self.pipe_error
+            capture_stopped = self._startup_capture_stopped
+            log_failure = self.failure
+
+        intervals = []
+        trimmed = False
+        if capture_stopped:
+            head_text = ""
+            tail_text = ""
+            match_text = None
+        else:
+            if raw_head:
+                intervals.append((0, len(raw_head)))
+            if raw_tail:
+                intervals.append((total - len(raw_tail), total))
+            if raw_match is not None and match_start is not None:
+                intervals.append((match_start, match_start + len(raw_match)))
+
+            head_text, head_trimmed = trim_for_json(sanitize_excerpt(raw_head), DIAG_HEAD_JSON_LIMIT)
+            tail_text, tail_trimmed = trim_for_json(sanitize_excerpt(raw_tail), DIAG_TAIL_JSON_LIMIT, keep_tail=True)
+            if raw_match is not None:
+                match_text, match_trimmed = trim_for_json(sanitize_excerpt(raw_match), DIAG_MATCH_JSON_LIMIT)
+            else:
+                match_text, match_trimmed = None, False
+            trimmed = head_trimmed or tail_trimmed or match_trimmed
+
+        return {
+            "totalBytes": total,
+            "logLimitBytes": LOG_LIMIT,
+            "logLimitExceeded": log_limit_exceeded,
+            "pipeError": pipe_error,
+            "startupCaptureStopped": capture_stopped,
+            "matchedMarker": matched_marker,
+            "matchedOffset": matched_offset,
+            "logFailure": log_failure,
+            "excerptOmitted": trimmed or not covers_stream(total, intervals),
+            "head": head_text,
+            "matchContext": match_text,
+            "tail": tail_text,
+        }
 
 
 def listeners():
@@ -377,29 +609,137 @@ def wait_ready(proc, log):
     expected = {("tcp", f"0100007F:{PORT:04X}")}
     while time.monotonic() < deadline:
         log.check()
-        require(proc.poll() is None, "SillyTavern exited before readiness")
+        if proc.poll() is not None:
+            log.reader.join(timeout=2)
+            log.check()
+            raise CheckFailed("SillyTavern exited before readiness")
         bound = listeners()
         if bound:
             require(bound == expected, "unexpected SillyTavern listening address")
+            log.check()
             return
         time.sleep(0.1)
     raise CheckFailed("SillyTavern startup timed out")
 
 
-def terminate_server(proc):
-    if proc.poll() is not None:
-        return False
-    proc.terminate()
+def stop_server(proc):
+    """Stop SillyTavern safely and return structured termination observations."""
+    info = {
+        "alreadyExited": False,
+        "sigtermSent": False,
+        "forcedKill": False,
+        "exitCode": None,
+        "graceful": False,
+        "error": None,
+    }
+    code = proc.poll()
+    if code is not None:
+        info["alreadyExited"] = True
+        info["exitCode"] = code
+        return info
+
     try:
-        return proc.wait(timeout=STOP_SECONDS) == 0
+        proc.terminate()
+        info["sigtermSent"] = True
+    except ProcessLookupError:
+        info["alreadyExited"] = True
+        try:
+            info["exitCode"] = proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            info["error"] = "failed to reap exited SillyTavern process"
+        return info
+    except OSError as error:
+        info["error"] = f"failed to send SIGTERM (errno={error.errno})"
+        return info
+
+    try:
+        code = proc.wait(timeout=STOP_SECONDS)
+        info["exitCode"] = code
+        info["graceful"] = code == 0
+        return info
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-        return False
+        info["forcedKill"] = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            info["error"] = f"failed to send SIGKILL to process group (errno={error.errno})"
+            return info
+        try:
+            info["exitCode"] = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            info["error"] = "SillyTavern process did not exit after SIGKILL"
+        except OSError as error:
+            info["error"] = f"failed to wait after SIGKILL (errno={error.errno})"
+        return info
+    except OSError as error:
+        info["error"] = f"failed to wait after SIGTERM (errno={error.errno})"
+        return info
+
+
+def terminate_server(proc):
+    return stop_server(proc)["graceful"]
+
+
+def observe_cleanup(proc, log):
+    """Stop SillyTavern and observe cleanup properties independently of log.check()."""
+    cleanup_failures = []
+    stop = stop_server(proc)
+    if stop["error"] is not None:
+        cleanup_failures.append(stop["error"])
+    if stop["forcedKill"]:
+        cleanup_failures.append("SillyTavern required forced termination (SIGKILL)")
+
+    log.reader.join(timeout=5)
+    log_reader_closed = not log.reader.is_alive()
+    if not log_reader_closed:
+        cleanup_failures.append("SillyTavern log did not close")
+
+    pipe_closed = False
+    try:
+        proc.stdout.close()
+        pipe_closed = True
+    except OSError as error:
+        cleanup_failures.append(f"SillyTavern log pipe close failed (errno={error.errno})")
+
+    try:
+        port_released()
+        port_ok = True
+    except CheckFailed as error:
+        port_ok = False
+        cleanup_failures.append(str(error))
+    except OSError as error:
+        port_ok = None
+        cleanup_failures.append(f"port-release check could not be performed (errno={error.errno})")
+
+    try:
+        process_scope()
+        scope_ok = True
+    except CheckFailed as error:
+        scope_ok = False
+        cleanup_failures.append(str(error))
+    except OSError as error:
+        scope_ok = None
+        cleanup_failures.append(f"process-scope check could not be performed (errno={error.errno})")
+
+    return {
+        "alreadyExited": stop["alreadyExited"],
+        "sigtermSent": stop["sigtermSent"],
+        "forcedKill": stop["forcedKill"],
+        "exitCode": stop["exitCode"],
+        "gracefulShutdown": stop["graceful"],
+        "logReaderClosed": log_reader_closed,
+        "pipeClosed": pipe_closed,
+        "portReleased": port_ok,
+        "processScopeClean": scope_ok,
+        "cleanupOk": not cleanup_failures,
+        "cleanupFailures": cleanup_failures,
+    }
 
 
 @contextmanager
-def server(root, config, enabled):
+def server(root, config, enabled, failure_details=None):
     process_scope()
     port_released()
     check_descriptors()
@@ -410,28 +750,53 @@ def server(root, config, enabled):
                             cwd="/st", env=env, close_fds=True, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     log = ServerLog(proc.stdout)
-    primary_failure = False
+    primary_exc = None
+    startup_completed = False
     try:
         wait_ready(proc, log)
+        log.stop_startup_capture()
+        log.check()
+        startup_completed = True
         yield
-    except BaseException:
-        primary_failure = True
+    except BaseException as error:
+        primary_exc = error
         raise
     finally:
-        try:
-            graceful = terminate_server(proc)
-            log.reader.join(timeout=5)
-            require(not log.reader.is_alive(), "SillyTavern log did not close")
-            log.check()
-            require(graceful, "SillyTavern did not exit gracefully after SIGTERM")
-            port_released()
-            process_scope()
-        except (CheckFailed, OSError, subprocess.TimeoutExpired):
-            if not primary_failure:
-                raise
-            emit("failure", phase="shutdown", reason="SillyTavern cleanup check failed")
-        finally:
-            proc.stdout.close()
+        lifecycle = observe_cleanup(proc, log)
+        log_failure = log.current_failure()
+        diag = log.diagnostics() if (not startup_completed or log_failure is not None) else None
+        if primary_exc is not None:
+            if failure_details is not None:
+                failure_details["lifecycle"] = lifecycle
+                if diag is not None:
+                    failure_details["diagnostics"] = diag
+            if isinstance(primary_exc, CheckFailed):
+                primary_exc.details["lifecycle"] = lifecycle
+                if diag is not None:
+                    primary_exc.details["diagnostics"] = diag
+        else:
+            shutdown_error = None
+            if not lifecycle["logReaderClosed"]:
+                shutdown_error = "SillyTavern log did not close"
+            elif log_failure is not None:
+                shutdown_error = log_failure
+            elif not lifecycle["gracefulShutdown"]:
+                shutdown_error = "SillyTavern did not exit gracefully after SIGTERM"
+            elif (lifecycle["portReleased"] is not True
+                  or lifecycle["processScopeClean"] is not True
+                  or not lifecycle["pipeClosed"]):
+                shutdown_error = (
+                    lifecycle["cleanupFailures"][0]
+                    if lifecycle["cleanupFailures"]
+                    else "SillyTavern cleanup check failed"
+                )
+            if shutdown_error is not None:
+                extra = {"lifecycle": lifecycle}
+                if diag is not None:
+                    extra["diagnostics"] = diag
+                if failure_details is not None:
+                    failure_details.update(extra)
+                raise CheckFailed(shutdown_error, **extra)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -552,9 +917,9 @@ def check_http(case, client):
     return results
 
 
-def run_case(case, root, config):
+def run_case(case, root, config, failure_details=None):
     check_integrity(root)
-    with server(root, config, enabled=case != "disabled"):
+    with server(root, config, enabled=case != "disabled", failure_details=failure_details):
         observed = check_http(case, Client())
     emit("case", name=case, http=observed, integrity=check_integrity(root),
          shutdown="SIGTERM, exit 0, port released")
@@ -566,6 +931,7 @@ def stop_requested(_signal, _frame):
 
 def main(probe):
     phase = "boundary"
+    details = {}
     try:
         check_boundary(probe)
         phase = "runtime"
@@ -573,17 +939,19 @@ def main(probe):
         phase = "fixture"
         roots = prepare_roots()
         for phase, root in (("disabled", "single"), ("enabled", "single"), ("multi-user", "multi")):
-            run_case(phase, *roots[root])
+            details = {}
+            run_case(phase, *roots[root], failure_details=details)
         require(digest(PLUGIN) == ENTRY_SHA, "shipping entrypoint changed")
         emit("complete", entrySha256=ENTRY_SHA)
         return 0
     except CheckFailed as error:
         failure = str(error)
+        details = error.details or details
     except OSError as error:
         failure = f"system operation failed (errno={error.errno})"
     except (ValueError, TypeError, KeyError, subprocess.SubprocessError):
         failure = "invalid or incomplete setup, HTTP or lifecycle evidence"
-    emit("failure", phase=phase, reason=failure)
+    emit("failure", phase=phase, reason=failure, **details)
     return 1
 
 

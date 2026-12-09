@@ -42,15 +42,22 @@ stgit -C "$prep/upstream" checkout-index --all --prefix="$stage/"
 sha256sum "$stage/.npmrc" "$stage/package-lock.json" "$stage/server.js"
 ```
 
-Compare the three file hashes against the constants in the reviewed launcher before installation. The pinned upstream `.npmrc` sets `ignore-scripts=true` and other package acquisition controls. Review the pinned dependency inputs, then run this separately authorized preparation command with a clean environment, no user/global npm config and the untouched lockfile. The npm version must support the reviewed project's configuration. Record installation output privately, and stop on unsupported configuration, an install failure or unexpected changes.
+Compare the three file hashes against the constants in the reviewed launcher before installation. The pinned upstream `.npmrc` sets `ignore-scripts=true` and other package acquisition controls. Review the pinned dependency inputs, then run this separately authorized preparation command with a clean environment, two distinct empty private `0600` npm user and global configuration files (preparation amendment `G6-R1-P-A1`, required because npm 12.2.3 rejects reusing one source path such as `/dev/null` for multiple config layers) and the untouched lockfile. Verify both private npm configuration files are distinct regular files with mode `0600` and zero bytes before and after installation, and verify the effective npm configuration comes from the pinned upstream `.npmrc` with its controls unchanged. The npm version must support the reviewed project's configuration. Record installation output privately, and stop on unsupported configuration, an install failure or unexpected changes.
 
 ```zsh
+install -m 0600 /dev/null "$prep/npm-user.npmrc"
+install -m 0600 /dev/null "$prep/npm-global.npmrc"
+stat -c '%d:%i %a %s %F %n' "$prep/npm-user.npmrc" "$prep/npm-global.npmrc"
 (
   cd -- "$stage"
   env -i HOME="$prep/npm-home" PATH=/usr/bin \
-    npm ci --userconfig=/dev/null --globalconfig=/dev/null --cache="$prep/npm-cache" \
-    --no-audit --no-fund
+    npm config --userconfig="$prep/npm-user.npmrc" --globalconfig="$prep/npm-global.npmrc" \
+    get ignore-scripts min-release-age allow-directory allow-file allow-git
+  env -i HOME="$prep/npm-home" PATH=/usr/bin \
+    npm ci --userconfig="$prep/npm-user.npmrc" --globalconfig="$prep/npm-global.npmrc" \
+    --cache="$prep/npm-cache" --no-audit --no-fund
 ) > "$prep/npm.log" 2>&1
+stat -c '%d:%i %a %s %F %n' "$prep/npm-user.npmrc" "$prep/npm-global.npmrc"
 stgit --git-dir="$prep/upstream/.git" --work-tree="$stage" \
   diff --no-ext-diff --no-textconv --exit-code "$st_commit" --
 stgit --git-dir="$prep/upstream/.git" --work-tree="$stage" \
@@ -93,6 +100,17 @@ env -i HOME="$HOME" PATH=/usr/bin /usr/bin/python3 -I -B "$launcher" \
 
 Require exit 0 and `PASS` with the boundary observations, all three HTTP cases, both integrity audits, and normal shutdown and port release. The supervisor checks six namespace IDs, the exact environment including `PWD=/work`, the fixed mount topology, the source and canary probes, loopback, credentials and inherited streams before Node starts. The `canaryInaccessible` result records that the canary path failed to resolve inside the sandbox with `ENOENT` or `ENOTDIR`. A permission-denied result fails the check. The supervisor runs disabled and enabled single-user cases, then an enabled multi-user case with the pinned ST default account and standard login and CSRF middleware. ST skips default content seeding so each character directory contains only its fixed, equivalent 68-byte synthetic PNG. Record observed runtime, filesystem and lifecycle behavior for this run, including temporary files and any startup write constraint. For the original evidence, see the [G5 acceptance record](../../../docs/acceptance/H01-B3-D2-D-G5-native-read-only-acceptance.md).
 
-The process deadline is 15 minutes, with up to five minutes per startup and 10 seconds per HTTP request. Each normal ST shutdown gets 15 seconds before forced termination. The private mount ceilings are 2 GiB for `/work` and 512 MiB for `/tmp`. The launcher and supervisor drain output with bounded retention and emit only structured observations and fixed diagnostics. Manual interruption ends this attempt. The launcher terminates its Bubblewrap monitor and checks closure of the reaper's lifetime pipe and the capture pipes. On any failure or interruption, retain the evidence and verify the exact launched run has exited before considering another attempt. Never kill unrelated processes or widen the profile to make startup pass. Record missing or incomplete cleanup evidence explicitly.
+The process deadline is 15 minutes, with up to five minutes per startup and 10 seconds per HTTP request. Each normal ST shutdown gets 15 seconds before forced termination. The private mount ceilings are 2 GiB for `/work` and 512 MiB for `/tmp`. The launcher and supervisor drain output continuously with bounded retention and emit only structured observations and fixed diagnostics.
+
+### Diagnostic evidence and lifecycle policy (G6-R2)
+
+In `G6-R1-N01`, the effective isolation boundary, Node runtime, teardown and input-preservation checks passed, but the `disabled` SillyTavern case failed with only a generic log classification and `"SillyTavern cleanup check failed"` because `ServerLog` discarded startup output and matching markers and repeated `log.check()` aborted cleanup inspection. G6-R2 revises failure observability without widening the sandbox or weakening teardown guarantees:
+
+- Continuous draining, the 8 MiB fail-closed workload log ceiling and the original error classifications and marker policy remain unchanged.
+- During startup only, `ServerLog` retains bounded excerpts (beginning, recent tail and context around the first matching failure marker) within a fixed small memory budget, records the matched marker, total byte count and whether excerpts omit output (distinct from exceeding the 8 MiB log limit), strips terminal escapes, redacts sensitive startup values and enforces per-excerpt JSON byte ceilings so structured failure evidence stays well within the launcher's 64 KiB stream limit without new mounts or raw stdout dumps.
+- Startup text capture stops and clears before HTTP requests begin so HTTP bodies, cookies, CSRF tokens, credentials and post-startup log text are never exported.
+- Cleanup and lifecycle checks (whether SillyTavern had already exited, whether SIGTERM was sent, child exit status and any forced SIGKILL, log reader and pipe closure, port release, remaining process scope and specific cleanup failures or unperformable checks) are observed independently of a failed log check and reported separately from the primary workload failure. Normal-success requirements (graceful SIGTERM exit `0`, log closure, port release, clean process scope) remain strict, an already-exited or forcibly terminated process is never reported as a graceful shutdown, and a primary failure remains `FAIL` even if cleanup succeeds.
+
+Manual interruption ends this attempt. The launcher terminates its Bubblewrap monitor and checks closure of the reaper's lifetime pipe and the capture pipes. On any failure or interruption, retain the evidence and verify the exact launched run has exited before considering another attempt. Never kill unrelated processes or widen the profile to make startup pass. Record missing or incomplete cleanup evidence explicitly.
 
 Preserve the stage and receipts pending owner assessment. Any cleanup is limited to explicitly selected disposable paths after owner approval. Keep the archive, recovery ZIP, patch and original evidence. Tmpfs supports child restarts within one sandbox. G6-W, power-loss durability, write activation and publication have separate gates.

@@ -235,3 +235,86 @@ class LauncherTests(unittest.TestCase):
         events[0]["mounts"] = mounts
         events[3]["http"] = {"resolve": 200}
         self.assertIsNotNone(launcher.interpret_events(encoded(events), probe)[1])
+
+    def test_structured_failure_evidence_is_compatible_with_launcher_stream_limit(self):
+        import supervisor
+
+        script_path = Path(launcher.__file__).with_name("supervisor.py")
+        self.assertLessEqual(script_path.stat().st_size, launcher.STREAM_LIMIT)
+
+        # Build worst-case bounded startup diagnostics (adversarial escape-heavy output) plus lifecycle.
+        read_fd, write_fd = os.pipe()
+        pipe = os.fdopen(read_fd, "rb")
+        log = supervisor.ServerLog(pipe)
+        try:
+            os.write(write_fd, b"Node version: v24.22.3\nError: EROFS: read-only file system, open '/st/x'\n")
+            os.write(write_fd, ('"' + "\u2603\\").encode("utf-8") * 2000)
+        finally:
+            os.close(write_fd)
+            log.reader.join(timeout=5)
+            pipe.close()
+
+        probe = {
+            "namespaces": {name: f"{name}:[1]" for name in launcher.NAMESPACES},
+            "stage": [1, 4], "usr": [1, 5], "supervisorSha256": "script", "nodeSha256": "node",
+        }
+        mounts = {path: {"fs": "tmpfs", "options": ["nodev", "nosuid", "relatime", "ro"], "propagation": []}
+                  for path in ("/", "/usr", "/st", "/work", "/tmp", "/proc", "/dev", "/dev/pts", "/supervisor.py")}
+        failure_events = [
+            {"event": "boundary", "namespaces": {name: f"{name}:[2]" for name in launcher.NAMESPACES},
+             "stage": probe["stage"], "usr": probe["usr"], "supervisorSha256": "script",
+             "lockSha256": launcher.LOCK_SHA, "entrySha256": launcher.PLUGIN_SHA,
+             "canaryInaccessible": True, "loopback": True, "sourceCreateErrno": errno.EROFS, "mounts": mounts},
+            {"event": "node", "version": "v24.22.3", "sha256": "node"},
+            *[{"event": "case", "name": case, "http": http, "shutdown": "SIGTERM, exit 0, port released",
+               "integrity": {"pngSha256": launcher.PNG_SHA, "sidecarAbsent": True, "entrySha256": launcher.PLUGIN_SHA}}
+              for case, http in zip(launcher.CASES[:2], launcher.HTTP_STATUS[:2], strict=True)],
+            {
+                "event": "failure",
+                "phase": "multi-user",
+                "reason": "SillyTavern reported a startup, plugin or filesystem error",
+                "diagnostics": log.diagnostics(),
+                "lifecycle": {
+                    "alreadyExited": True,
+                    "sigtermSent": False,
+                    "forcedKill": False,
+                    "exitCode": 1,
+                    "gracefulShutdown": False,
+                    "logReaderClosed": True,
+                    "pipeClosed": True,
+                    "portReleased": True,
+                    "processScopeClean": True,
+                    "cleanupOk": True,
+                    "cleanupFailures": [],
+                },
+            },
+        ]
+        stream = b"".join(
+            (json.dumps(item, sort_keys=True) + "\n").encode("ascii") for item in failure_events
+        )
+        self.assertLess(len(stream), launcher.STREAM_LIMIT)
+
+        with ExitStack() as stack:
+            out_r, out_w = os.pipe()
+            err_r, err_w = os.pipe()
+            life_r, life_w = os.pipe()
+            stack.callback(os.close, life_r)
+            fake = Mock(returncode=1)
+            fake.stdout = stack.enter_context(os.fdopen(out_r, "rb"))
+            fake.stderr = stack.enter_context(os.fdopen(err_r, "rb"))
+            os.write(out_w, stream)
+            os.close(out_w)
+            os.close(err_w)
+            os.close(life_w)
+            buffers, collect_failure, closed = launcher.collect(fake, life_r, 5)
+
+        self.assertIsNone(collect_failure)
+        self.assertTrue(closed)
+        parsed, evidence_failure = launcher.interpret_events(buffers["stdout"], probe)
+        self.assertEqual(evidence_failure, "missing or inconsistent supervisor evidence")
+        self.assertEqual(len(parsed), len(failure_events))
+        self.assertEqual(parsed[-1]["event"], "failure")
+        self.assertEqual(parsed[-1]["diagnostics"]["matchedMarker"], "erofs")
+        self.assertTrue(parsed[-1]["diagnostics"]["excerptOmitted"])
+        self.assertFalse(parsed[-1]["diagnostics"]["logLimitExceeded"])
+        self.assertTrue(parsed[-1]["lifecycle"]["cleanupOk"])

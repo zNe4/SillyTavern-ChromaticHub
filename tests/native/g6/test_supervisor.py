@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -190,3 +191,447 @@ class SupervisorTests(unittest.TestCase):
         proc.terminate.assert_called_once()
         kill.assert_called_once_with(3412, supervisor.signal.SIGKILL)
         self.assertEqual(proc.wait.call_count, 2)
+
+    def _wait_log_length(self, log, target):
+        deadline = time.monotonic() + 2
+        while log.length < target and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertGreaterEqual(log.length, target)
+
+    def _run_log(self, chunks, *, stop_after=None):
+        read_fd, write_fd = os.pipe()
+        pipe = os.fdopen(read_fd, "rb")
+        log = supervisor.ServerLog(pipe)
+        try:
+            for index, chunk in enumerate(chunks):
+                os.write(write_fd, chunk)
+                if stop_after == index:
+                    # Wait until the reader thread drains the startup bytes before stopping capture.
+                    expected = sum(len(item) for item in chunks[:index + 1])
+                    self._wait_log_length(log, expected)
+                    log.stop_startup_capture()
+        finally:
+            os.close(write_fd)
+            log.reader.join(timeout=5)
+            pipe.close()
+        self.assertFalse(log.reader.is_alive())
+        return log
+
+    def test_distinct_startup_failures_produce_distinct_diagnostics(self):
+        erofs_payload = (
+            b"Node version: v24.22.3.\nUsing config path: /work/config/single.yaml\n"
+            b"Error: EROFS: read-only file system, open '/st/public/test.tmp'\n"
+            b"    at Object.openSync (node:fs:561:18)\n"
+        )
+        eacces_payload = (
+            b"Node version: v24.22.3.\nUsing config path: /work/config/single.yaml\n"
+            b"Error: EACCES: permission denied, mkdir '/st/cache/dir'\n"
+            b"    at Object.mkdirSync (node:fs:1395:26)\n"
+        )
+        erofs_log = self._run_log([erofs_payload])
+        eacces_log = self._run_log([eacces_payload])
+
+        self.assertEqual(erofs_log.failure, "SillyTavern reported a startup, plugin or filesystem error")
+        self.assertEqual(eacces_log.failure, "SillyTavern reported a startup, plugin or filesystem error")
+        erofs_diag = erofs_log.diagnostics()
+        eacces_diag = eacces_log.diagnostics()
+
+        self.assertEqual(erofs_diag["matchedMarker"], "erofs")
+        self.assertEqual(eacces_diag["matchedMarker"], "eacces")
+        self.assertEqual(erofs_diag["totalBytes"], len(erofs_payload))
+        self.assertEqual(eacces_diag["totalBytes"], len(eacces_payload))
+        self.assertFalse(erofs_diag["excerptOmitted"])
+        self.assertFalse(erofs_diag["logLimitExceeded"])
+        self.assertIn("/st/public/test.tmp", erofs_diag["matchContext"])
+        self.assertIn("openSync (node:fs:561:18)", erofs_diag["matchContext"])
+        self.assertIn("/st/cache/dir", eacces_diag["matchContext"])
+        self.assertIn("mkdirSync (node:fs:1395:26)", eacces_diag["matchContext"])
+        self.assertNotEqual(erofs_diag["matchContext"], eacces_diag["matchContext"])
+
+    def test_marker_crossing_read_boundaries_preserves_context(self):
+        prefix = b"boot-line-before\n" * 10
+        marker_part1 = b"A critical er"
+        marker_part2 = b"ror has occurred while starting the server:\n"
+        stack = b"Error: EROFS: read-only file system, open '/st/split.tmp'\n    at start (/st/server.js:16:5)\n"
+        read_fd, write_fd = os.pipe()
+        pipe = os.fdopen(read_fd, "rb")
+        log = supervisor.ServerLog(pipe)
+        try:
+            target = 0
+            for chunk in (prefix, marker_part1, marker_part2, stack):
+                os.write(write_fd, chunk)
+                target += len(chunk)
+                self._wait_log_length(log, target)
+        finally:
+            os.close(write_fd)
+            log.reader.join(timeout=5)
+            pipe.close()
+
+        diag = log.diagnostics()
+        self.assertEqual(log.failure, "SillyTavern reported a startup, plugin or filesystem error")
+        self.assertEqual(diag["matchedMarker"], "a critical error has occurred")
+        self.assertEqual(diag["matchedOffset"], len(prefix))
+        self.assertIn("boot-line-before", diag["matchContext"])
+        self.assertIn("A critical error has occurred while starting the server:", diag["matchContext"])
+        self.assertIn("/st/split.tmp", diag["matchContext"])
+        self.assertIn("at start (/st/server.js:16:5)", diag["matchContext"])
+
+    def test_bounded_capture_distinguishes_omission_from_log_limit(self):
+        self.assertEqual(supervisor.LOG_LIMIT, 8 * 1024**2)
+        head_banner = b"START-BANNER\n"
+        middle_pad = b"m" * 6000 + b"\n"
+        error_block = b"Error: EROFS: read-only file system, open '/st/mid.tmp'\n    at fn (/st/src/a.js:10:2)\n"
+        tail_pad = b"t" * 6000 + b"\nEND-BANNER\n"
+        log = self._run_log([head_banner, middle_pad, error_block, tail_pad])
+        diag = log.diagnostics()
+
+        self.assertEqual(diag["totalBytes"], len(head_banner) + len(middle_pad) + len(error_block) + len(tail_pad))
+        self.assertTrue(diag["excerptOmitted"])
+        self.assertFalse(diag["logLimitExceeded"])
+        self.assertEqual(log.failure, "SillyTavern reported a startup, plugin or filesystem error")
+        self.assertEqual(diag["matchedMarker"], "erofs")
+        self.assertTrue(diag["head"].startswith("START-BANNER\n"))
+        self.assertIn("/st/mid.tmp", diag["matchContext"])
+        self.assertTrue(diag["tail"].endswith("END-BANNER\n"))
+        self.assertLessEqual(len(log._head), supervisor.DIAG_HEAD_LIMIT)
+        self.assertLessEqual(len(log._tail), supervisor.DIAG_TAIL_LIMIT)
+        self.assertLessEqual(len(log._match_context), supervisor.DIAG_MATCH_BEFORE + supervisor.DIAG_MATCH_AFTER)
+
+        # Oversized log exceeding LOG_LIMIT fails closed with logLimitExceeded=True while staying bounded.
+        with patch.object(supervisor, "LOG_LIMIT", 4096):
+            over_log = self._run_log([b"a" * 3000, b"b" * 3000])
+            over_diag = over_log.diagnostics()
+        self.assertEqual(over_log.failure, "SillyTavern log limit exceeded")
+        self.assertTrue(over_diag["logLimitExceeded"])
+        self.assertTrue(over_diag["excerptOmitted"])
+        self.assertEqual(over_diag["totalBytes"], 6000)
+        self.assertEqual(over_diag["logLimitBytes"], 4096)
+        self.assertLessEqual(len(over_log._head), supervisor.DIAG_HEAD_LIMIT)
+        self.assertLessEqual(len(over_log._tail), supervisor.DIAG_TAIL_LIMIT)
+
+        # Adversarial escape-heavy UTF-8 stays strictly bounded after JSON serialization.
+        adversarial = ('"' + "\u2603\\").encode("utf-8") * 2000
+        adv_log = self._run_log([b"Error: EROFS ", adversarial])
+        adv_diag = adv_log.diagnostics()
+        encoded = json.dumps({"event": "failure", "phase": "disabled", "reason": "x", "diagnostics": adv_diag})
+        self.assertLess(len(encoded.encode("ascii")), 16 * 1024)
+        self.assertTrue(adv_diag["excerptOmitted"])
+
+    def test_no_export_of_post_startup_http_logs_or_sensitive_startup_values(self):
+        # 1. Post-startup capture cutoff excludes HTTP-phase logs even if a post-startup marker fires.
+        startup_bytes = b"SillyTavern 1.17.0\nSillyTavern is listening on IPv4: 127.0.0.1:18765\n"
+        http_bytes = (
+            b"POST /api/users/login body={\"handle\":\"default-user\",\"secret\":\"http-body-secret\"}\n"
+            b"Cookie: session-deadbeef=cookieval999\n"
+            b"X-CSRF-Token: csrftoken0123456789abcdef\n"
+            b"Error: EROFS during post-startup HTTP handling\n"
+        )
+        log = self._run_log([startup_bytes, http_bytes], stop_after=0)
+        diag = log.diagnostics()
+        dumped = json.dumps(diag)
+        self.assertTrue(diag["startupCaptureStopped"])
+        self.assertEqual(diag["matchedMarker"], "erofs")
+        self.assertEqual(diag["head"], "")
+        self.assertEqual(diag["tail"], "")
+        self.assertIsNone(diag["matchContext"])
+        self.assertTrue(diag["excerptOmitted"])
+        for forbidden in ("http-body-secret", "cookieval999", "csrftoken0123456789abcdef", "POST /api/users/login"):
+            self.assertNotIn(forbidden, dumped)
+
+        # 2. Sensitive startup values are redacted while diagnostic paths and stack frames remain readable.
+        sensitive_startup = (
+            b"\x1b[31mError: EROFS: read-only file system, open '/work/data/single/cookie-secret.txt'\x1b[0m\n"
+            b"    at getCookieSecret (/st/src/users.js:596:5)\n"
+            b"[Request Proxy] Proxy URL is used: http://alice:hunter2@proxy.local:8080/path\n"
+            b"Redirecting SILLYTAVERN_COOKIESECRET=raw-env-secret -> SILLYTAVERN_COOKIESECRET=raw-env-secret\n"
+            b"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n"
+            b"Set-Cookie: session-1234abcd=topsecretcookie; HttpOnly\n"
+            b"'x-csrf-token': 'csrf-secret-value-1234567890'\n"
+            b"config: { cookieSecret: 'cs-val-999', password: \"pw-secret\", api_key_openai: 'sk-abcdef0123456789abcdef' }\n"
+            b"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\n"
+        )
+        redacted_log = self._run_log([sensitive_startup])
+        redacted_diag = redacted_log.diagnostics()
+        redacted_dump = json.dumps(redacted_diag)
+        self.assertIn("/work/data/single/cookie-secret.txt", redacted_diag["matchContext"])
+        self.assertIn("/st/src/users.js:596:5", redacted_diag["matchContext"])
+        self.assertIn("http://[REDACTED]@proxy.local:8080/path", redacted_diag["matchContext"])
+        for secret in (
+            "hunter2",
+            "raw-env-secret",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "topsecretcookie",
+            "csrf-secret-value-1234567890",
+            "cs-val-999",
+            "pw-secret",
+            "sk-abcdef0123456789abcdef",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+        ):
+            self.assertNotIn(secret, redacted_dump)
+
+    def _fake_process(self, *, initial_output=b"", already_exited=None, term_exit=0, stall=False):
+        read_fd, write_fd = os.pipe()
+        stdout = os.fdopen(read_fd, "rb")
+        if initial_output:
+            os.write(write_fd, initial_output)
+        closed = False
+
+        def close_write():
+            nonlocal closed
+            if not closed:
+                closed = True
+                os.close(write_fd)
+
+        if already_exited is not None:
+            close_write()
+
+        proc = Mock(pid=4242, stdout=stdout)
+        state = {"code": already_exited}
+        proc.poll.side_effect = lambda: state["code"]
+
+        def terminate():
+            if not stall:
+                state["code"] = term_exit
+                close_write()
+
+        def wait(timeout=None):
+            if state["code"] is not None:
+                return state["code"]
+            if stall:
+                raise subprocess.TimeoutExpired("synthetic", timeout)
+            return state["code"]
+
+        def force_kill(_pid, _sig):
+            state["code"] = -9
+            close_write()
+
+        proc.terminate.side_effect = terminate
+        proc.wait.side_effect = wait
+        return proc, write_fd, close_write, force_kill
+
+    def test_startup_failure_followed_by_independent_successful_cleanup(self):
+        payload = (
+            b"Node version: v24.22.3.\n"
+            b"Error: EROFS: read-only file system, open '/st/ro-probe'\n"
+            b"    at openSync (node:fs:561:18)\n"
+        )
+        proc, _wfd, close_write, _kill = self._fake_process(initial_output=payload, already_exited=1)
+        try:
+            with (patch.object(supervisor, "process_scope") as scope,
+                  patch.object(supervisor, "port_released") as port,
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "listeners", return_value=set()),
+                  patch.object(supervisor.subprocess, "Popen", return_value=proc)):
+                with self.assertRaises(supervisor.CheckFailed) as raised:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), False):
+                        self.fail("body must not run after startup failure")
+        finally:
+            close_write()
+
+        self.assertEqual(str(raised.exception), "SillyTavern reported a startup, plugin or filesystem error")
+        # Both pre-spawn and post-failure independent cleanup checks executed despite log.check() failure.
+        self.assertEqual(scope.call_count, 2)
+        self.assertEqual(port.call_count, 2)
+
+        diag = raised.exception.details["diagnostics"]
+        lifecycle = raised.exception.details["lifecycle"]
+        self.assertEqual(diag["matchedMarker"], "erofs")
+        self.assertIn("/st/ro-probe", diag["matchContext"])
+        self.assertEqual(lifecycle, {
+            "alreadyExited": True,
+            "sigtermSent": False,
+            "forcedKill": False,
+            "exitCode": 1,
+            "gracefulShutdown": False,
+            "logReaderClosed": True,
+            "pipeClosed": True,
+            "portReleased": True,
+            "processScopeClean": True,
+            "cleanupOk": True,
+            "cleanupFailures": [],
+        })
+
+    def test_cleanup_failure_is_observed_while_preserving_primary_failure(self):
+        payload = b"Error: EACCES: permission denied, open '/st/restricted'\n"
+        proc, _wfd, close_write, force_kill = self._fake_process(initial_output=payload, stall=True)
+        port_calls = [None, supervisor.CheckFailed("SillyTavern port was not released")]
+        scope_calls = [None, OSError(13, "proc unreadable")]
+        try:
+            with (patch.object(supervisor, "process_scope", side_effect=scope_calls) as scope,
+                  patch.object(supervisor, "port_released", side_effect=port_calls) as port,
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "listeners", return_value=set()),
+                  patch.object(supervisor.os, "killpg", side_effect=force_kill) as killpg,
+                  patch.object(supervisor.subprocess, "Popen", return_value=proc)):
+                with self.assertRaises(supervisor.CheckFailed) as raised:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), False):
+                        self.fail("body must not run after startup failure")
+        finally:
+            close_write()
+
+        # Primary failure is preserved intact.
+        self.assertEqual(str(raised.exception), "SillyTavern reported a startup, plugin or filesystem error")
+        self.assertEqual(raised.exception.details["diagnostics"]["matchedMarker"], "eacces")
+        self.assertIn("/st/restricted", raised.exception.details["diagnostics"]["matchContext"])
+        killpg.assert_called_once_with(4242, supervisor.signal.SIGKILL)
+        self.assertEqual(port.call_count, 2)
+        self.assertEqual(scope.call_count, 2)
+
+        lifecycle = raised.exception.details["lifecycle"]
+        self.assertFalse(lifecycle["alreadyExited"])
+        self.assertTrue(lifecycle["sigtermSent"])
+        self.assertTrue(lifecycle["forcedKill"])
+        self.assertEqual(lifecycle["exitCode"], -9)
+        self.assertFalse(lifecycle["gracefulShutdown"])
+        self.assertTrue(lifecycle["logReaderClosed"])
+        self.assertTrue(lifecycle["pipeClosed"])
+        self.assertFalse(lifecycle["portReleased"])
+        self.assertIsNone(lifecycle["processScopeClean"])
+        self.assertFalse(lifecycle["cleanupOk"])
+        self.assertEqual(lifecycle["cleanupFailures"], [
+            "SillyTavern required forced termination (SIGKILL)",
+            "SillyTavern port was not released",
+            "process-scope check could not be performed (errno=13)",
+        ])
+
+    def test_normal_lifecycle_requirements_remain_strict(self):
+        # 1. Healthy startup, pre-HTTP capture cutoff, clean SIGTERM exit 0 -> succeeds cleanly.
+        proc, wfd, close_write, _kill = self._fake_process(initial_output=b"SillyTavern listening\n", term_exit=0)
+        try:
+            with (patch.object(supervisor, "process_scope"),
+                  patch.object(supervisor, "port_released"),
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "wait_ready"),
+                  patch.object(supervisor.subprocess, "Popen", return_value=proc)):
+                with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), True):
+                    os.write(wfd, b"POST /api/plugins/chromatic-hub/v1/resolve Cookie: session-12345678=abc\n")
+        finally:
+            close_write()
+        proc.terminate.assert_called_once()
+
+        # 2. Already-exited process (even exit 0) is rejected as non-graceful on a normal run.
+        exited_proc, _wfd2, close_write2, _kill2 = self._fake_process(already_exited=0)
+        try:
+            with (patch.object(supervisor, "process_scope"),
+                  patch.object(supervisor, "port_released"),
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "wait_ready"),
+                  patch.object(supervisor.subprocess, "Popen", return_value=exited_proc)):
+                with self.assertRaisesRegex(supervisor.CheckFailed, "did not exit gracefully") as raised:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), False):
+                        pass
+        finally:
+            close_write2()
+        self.assertTrue(raised.exception.details["lifecycle"]["alreadyExited"])
+        self.assertFalse(raised.exception.details["lifecycle"]["gracefulShutdown"])
+
+        # 3. Forcibly killed process is rejected as non-graceful on a normal run.
+        stalled_proc, _wfd3, close_write3, force_kill3 = self._fake_process(stall=True)
+        try:
+            with (patch.object(supervisor, "process_scope"),
+                  patch.object(supervisor, "port_released"),
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "wait_ready"),
+                  patch.object(supervisor.os, "killpg", side_effect=force_kill3),
+                  patch.object(supervisor.subprocess, "Popen", return_value=stalled_proc)):
+                with self.assertRaisesRegex(supervisor.CheckFailed, "did not exit gracefully") as raised2:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), False):
+                        pass
+        finally:
+            close_write3()
+        self.assertTrue(raised2.exception.details["lifecycle"]["forcedKill"])
+        self.assertFalse(raised2.exception.details["lifecycle"]["gracefulShutdown"])
+
+        # 4. Post-startup HTTP failure exports lifecycle but no HTTP log text.
+        http_proc, wfd4, close_write4, _kill4 = self._fake_process(initial_output=b"ready\n", term_exit=0)
+        try:
+            with (patch.object(supervisor, "process_scope"),
+                  patch.object(supervisor, "port_released"),
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "wait_ready"),
+                  patch.object(supervisor.subprocess, "Popen", return_value=http_proc)):
+                with self.assertRaises(supervisor.CheckFailed) as raised3:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), True):
+                        os.write(wfd4, b"HTTP secret body X-CSRF-Token: live-token-99999999 EROFS\n")
+                        raise supervisor.CheckFailed("enabled resolve returned HTTP 500, expected 200")
+        finally:
+            close_write4()
+        self.assertEqual(str(raised3.exception), "enabled resolve returned HTTP 500, expected 200")
+        self.assertNotIn("live-token-99999999", json.dumps(raised3.exception.details))
+        self.assertTrue(raised3.exception.details["lifecycle"]["gracefulShutdown"])
+
+        # 5. Post-startup log marker after HTTP fails closed without exporting HTTP text and still observes cleanup.
+        post_proc, wfd5, close_write5, _kill5 = self._fake_process(initial_output=b"ready\n", term_exit=0)
+        try:
+            with (patch.object(supervisor, "process_scope") as scope5,
+                  patch.object(supervisor, "port_released") as port5,
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "wait_ready"),
+                  patch.object(supervisor.subprocess, "Popen", return_value=post_proc)):
+                with self.assertRaisesRegex(supervisor.CheckFailed, "startup, plugin or filesystem error") as raised4:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), True):
+                        os.write(wfd5, b"Cookie: session-abcdef01=httpsecret EROFS post-startup\n")
+        finally:
+            close_write5()
+        self.assertEqual(scope5.call_count, 2)
+        self.assertEqual(port5.call_count, 2)
+        self.assertTrue(raised4.exception.details["lifecycle"]["gracefulShutdown"])
+        self.assertTrue(raised4.exception.details["lifecycle"]["cleanupOk"])
+        post_diag = raised4.exception.details["diagnostics"]
+        self.assertTrue(post_diag["startupCaptureStopped"])
+        self.assertEqual(post_diag["matchedMarker"], "erofs")
+        self.assertEqual(post_diag["head"], "")
+        self.assertEqual(post_diag["tail"], "")
+        self.assertIsNone(post_diag["matchContext"])
+        self.assertNotIn("httpsecret", json.dumps(post_diag))
+
+        # 6. Normal run with port-release failure still fails and still observes process scope.
+        port_proc, _wfd6, close_write6, _kill6 = self._fake_process(initial_output=b"ready\n", term_exit=0)
+        try:
+            with (patch.object(supervisor, "process_scope") as scope6,
+                  patch.object(supervisor, "port_released",
+                               side_effect=[None, supervisor.CheckFailed("SillyTavern port was not released")]),
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "wait_ready"),
+                  patch.object(supervisor.subprocess, "Popen", return_value=port_proc)):
+                with self.assertRaisesRegex(supervisor.CheckFailed, "port was not released") as raised5:
+                    with supervisor.server(Path("/work/data/single"), Path("/work/config/single.yaml"), False):
+                        pass
+        finally:
+            close_write6()
+        self.assertEqual(scope6.call_count, 2)
+        self.assertFalse(raised5.exception.details["lifecycle"]["portReleased"])
+        self.assertTrue(raised5.exception.details["lifecycle"]["processScopeClean"])
+
+    def test_main_emits_structured_failure_with_diagnostics_and_lifecycle(self):
+        payload = b"Error: EROFS: read-only file system, open '/st/main-test'\n"
+        proc, _wfd, close_write, _kill = self._fake_process(initial_output=payload, already_exited=1)
+        roots = {"single": (Path("/work/data/single"), Path("/work/config/single.yaml")),
+                 "multi": (Path("/work/data/multi"), Path("/work/config/multi.yaml"))}
+        try:
+            with (patch.object(supervisor, "check_boundary"),
+                  patch.object(supervisor, "verify_node"),
+                  patch.object(supervisor, "prepare_roots", return_value=roots),
+                  patch.object(supervisor, "check_integrity"),
+                  patch.object(supervisor, "process_scope"),
+                  patch.object(supervisor, "port_released"),
+                  patch.object(supervisor, "check_descriptors"),
+                  patch.object(supervisor, "listeners", return_value=set()),
+                  patch.object(supervisor.subprocess, "Popen", return_value=proc),
+                  redirect_stdout(io.StringIO()) as out):
+                code = supervisor.main({"nodeSha256": "node"})
+        finally:
+            close_write()
+
+        self.assertEqual(code, 1)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(len(lines), 1)
+        event = lines[0]
+        self.assertEqual(event["event"], "failure")
+        self.assertEqual(event["phase"], "disabled")
+        self.assertEqual(event["reason"], "SillyTavern reported a startup, plugin or filesystem error")
+        self.assertEqual(event["diagnostics"]["matchedMarker"], "erofs")
+        self.assertIn("/st/main-test", event["diagnostics"]["matchContext"])
+        self.assertTrue(event["lifecycle"]["cleanupOk"])
+        self.assertTrue(event["lifecycle"]["alreadyExited"])
+        self.assertFalse(event["lifecycle"]["gracefulShutdown"])
