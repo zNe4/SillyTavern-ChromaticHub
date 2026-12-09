@@ -53,15 +53,14 @@ STARTUP_SECONDS = 300
 REQUEST_SECONDS = 10
 STOP_SECONDS = 15
 LOG_LIMIT = 8 * 1024**2
-LOG_MARKERS = (
-    b"erofs",
+LOG_TOKEN_MARKERS = (b"erofs", b"eacces", b"enospc")
+LOG_PHRASE_MARKERS = (
     b"read-only file system",
-    b"eacces",
-    b"enospc",
     b"plugin loading failed",
     b"a critical error has occurred",
     b"uncaught exception",
 )
+LOG_TOKEN_RE = re.compile(rb"(?<![a-z0-9_])(?:erofs|eacces|enospc)(?![a-z0-9_])")
 SCAN_TAIL_LIMIT = 64
 DIAG_HEAD_LIMIT = 1536
 DIAG_TAIL_LIMIT = 2048
@@ -407,6 +406,10 @@ def covers_stream(total, intervals):
     return covered >= total
 
 
+def is_ident_byte(value):
+    return (48 <= value <= 57) or (65 <= value <= 90) or (97 <= value <= 122) or value == 95
+
+
 class ServerLog:
     """Drain continuously with fixed-budget startup diagnostics and fail-closed limits."""
 
@@ -429,10 +432,11 @@ class ServerLog:
         self._match_context_start = None
         self._match_after_remaining = 0
         self._scan_tail = b""
+        self._scan_prev_ident = False
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
-    def _consume(self, block):
+    def _consume(self, block, *, eof=False):
         with self._lock:
             block_start = self.length
             self.length += len(block)
@@ -442,15 +446,30 @@ class ServerLog:
 
             prev_scan_len = len(self._scan_tail)
             scan = self._scan_tail + block.lower()
-            self._scan_tail = scan[-SCAN_TAIL_LIMIT:]
 
             best_pos = None
             best_marker = None
-            for marker in LOG_MARKERS:
-                pos = scan.find(marker)
-                if pos != -1 and (best_pos is None or pos < best_pos):
-                    best_pos = pos
-                    best_marker = marker
+            for match in LOG_TOKEN_RE.finditer(scan):
+                if match.end() < prev_scan_len:
+                    continue
+                if match.start() == 0 and self._scan_prev_ident:
+                    continue
+                if not eof and match.end() == len(scan):
+                    continue
+                best_pos = match.start()
+                best_marker = match.group(0)
+                break
+
+            if not eof:
+                for marker in LOG_PHRASE_MARKERS:
+                    pos = scan.find(marker)
+                    if pos != -1 and (best_pos is None or pos < best_pos):
+                        best_pos = pos
+                        best_marker = marker
+
+            if len(scan) > SCAN_TAIL_LIMIT:
+                self._scan_prev_ident = is_ident_byte(scan[-SCAN_TAIL_LIMIT - 1])
+            self._scan_tail = scan[-SCAN_TAIL_LIMIT:]
 
             first_match = best_marker is not None and self.matched_marker is None
             if best_marker is not None:
@@ -463,15 +482,16 @@ class ServerLog:
             if not self._capture_open:
                 return
 
-            if len(self._head) < DIAG_HEAD_LIMIT:
-                self._head.extend(block[:DIAG_HEAD_LIMIT - len(self._head)])
+            if block:
+                if len(self._head) < DIAG_HEAD_LIMIT:
+                    self._head.extend(block[:DIAG_HEAD_LIMIT - len(self._head)])
 
-            if len(block) >= DIAG_TAIL_LIMIT:
-                self._tail[:] = block[-DIAG_TAIL_LIMIT:]
-            else:
-                self._tail.extend(block)
-                if len(self._tail) > DIAG_TAIL_LIMIT:
-                    del self._tail[:-DIAG_TAIL_LIMIT]
+                if len(block) >= DIAG_TAIL_LIMIT:
+                    self._tail[:] = block[-DIAG_TAIL_LIMIT:]
+                else:
+                    self._tail.extend(block)
+                    if len(self._tail) > DIAG_TAIL_LIMIT:
+                        del self._tail[:-DIAG_TAIL_LIMIT]
 
             if first_match:
                 combined = bytes(self._pre_match) + block
@@ -483,7 +503,7 @@ class ServerLog:
                 self._match_context_start = combined_start + ctx_start
                 self._match_after_remaining = max(0, DIAG_MATCH_AFTER - (ctx_end - rel_pos))
                 self._pre_match.clear()
-            elif self.matched_marker is None:
+            elif block and self.matched_marker is None:
                 pre_limit = DIAG_MATCH_BEFORE + SCAN_TAIL_LIMIT
                 if len(block) >= pre_limit:
                     self._pre_match[:] = block[-pre_limit:]
@@ -491,7 +511,7 @@ class ServerLog:
                     self._pre_match.extend(block)
                     if len(self._pre_match) > pre_limit:
                         del self._pre_match[:-pre_limit]
-            elif self._match_after_remaining > 0:
+            elif block and self._match_after_remaining > 0:
                 take = min(len(block), self._match_after_remaining)
                 self._match_context.extend(block[:take])
                 self._match_after_remaining -= take
@@ -505,6 +525,8 @@ class ServerLog:
                 self.pipe_error = True
                 if self.failure is None:
                     self.failure = "SillyTavern log pipe failed"
+        else:
+            self._consume(b"", eof=True)
 
     def stop_startup_capture(self):
         """Stop retaining startup text before HTTP requests begin."""

@@ -635,3 +635,121 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(event["lifecycle"]["cleanupOk"])
         self.assertTrue(event["lifecycle"]["alreadyExited"])
         self.assertFalse(event["lifecycle"]["gracefulShutdown"])
+
+    def test_n02_a1_enable_access_log_and_embedded_identifiers_do_not_match(self):
+        n02_a1_startup = (
+            b"Node version: v24.22.3. Running in undefined environment. Server directory: /st\n"
+            b"Using config path: /work/config/single.yaml\n"
+            b"Adding missing config values to config.yaml: [\n"
+            b"  'securityOverride',\n"
+            b"  'logging.enableAccessLog',\n"
+            b"  'logging.minLogLevel'\n"
+            b"]\n"
+            b"custom_eacces_flag=1 EACCES2 preEROFS erofs_ok enospcHandler\n"
+        )
+        log = self._run_log([n02_a1_startup])
+        self.assertIsNone(log.failure)
+        diag = log.diagnostics()
+        self.assertIsNone(diag["matchedMarker"])
+        self.assertIsNone(diag["matchedOffset"])
+        self.assertIsNone(diag["matchContext"])
+        self.assertEqual(diag["totalBytes"], len(n02_a1_startup))
+
+    def test_standalone_and_mixed_case_filesystem_error_tokens_match(self):
+        cases = (
+            (b"Error: EACCES: permission denied, open '/st/x'\n", "eacces", 7),
+            (b"code: 'ErOfS', syscall: 'mkdir'\n", "erofs", 7),
+            (b"disk [eNoSpC] writing cache\n", "enospc", 6),
+        )
+        for payload, expected_marker, expected_offset in cases:
+            with self.subTest(marker=expected_marker):
+                log = self._run_log([payload])
+                self.assertEqual(log.failure, "SillyTavern reported a startup, plugin or filesystem error")
+                diag = log.diagnostics()
+                self.assertEqual(diag["matchedMarker"], expected_marker)
+                self.assertEqual(diag["matchedOffset"], expected_offset)
+                self.assertIn(expected_marker, diag["matchContext"].lower())
+
+    def test_streaming_token_boundaries_defer_until_right_boundary_or_eof(self):
+        # 1. Cross-chunk false positive: candidate ending at chunk boundary followed by ident char in next chunk.
+        read_fd, write_fd = os.pipe()
+        pipe = os.fdopen(read_fd, "rb")
+        log = supervisor.ServerLog(pipe)
+        try:
+            target = 0
+            for chunk in (b"prefix EACCES", b"sLog\n", b"logging.enabl", b"eAcce", b"s", b"sLog\n"):
+                os.write(write_fd, chunk)
+                target += len(chunk)
+                self._wait_log_length(log, target)
+                self.assertIsNone(log.current_failure())
+            # Also verify left-boundary ident preservation when scan_tail slices off the leading ident byte.
+            edge_chunk = b"my_eacces" + b" " * (supervisor.SCAN_TAIL_LIMIT - 6)
+            os.write(write_fd, edge_chunk)
+            target += len(edge_chunk)
+            self._wait_log_length(log, target)
+            self.assertIsNone(log.current_failure())
+            os.write(write_fd, b"still healthy\n")
+            target += len(b"still healthy\n")
+            self._wait_log_length(log, target)
+            self.assertIsNone(log.current_failure())
+        finally:
+            os.close(write_fd)
+            log.reader.join(timeout=5)
+            pipe.close()
+        self.assertIsNone(log.failure)
+
+        # 2. Cross-chunk genuine mixed-case match: deferred at chunk boundary, confirmed by non-ident next byte.
+        read_fd2, write_fd2 = os.pipe()
+        pipe2 = os.fdopen(read_fd2, "rb")
+        log2 = supervisor.ServerLog(pipe2)
+        try:
+            os.write(write_fd2, b"boot: eAc")
+            self._wait_log_length(log2, 9)
+            self.assertIsNone(log2.current_failure())
+            os.write(write_fd2, b"CeS")
+            self._wait_log_length(log2, 12)
+            # Right boundary not yet known -> must not prematurely fail.
+            self.assertIsNone(log2.current_failure())
+            os.write(write_fd2, b": permission denied '/st/a'\n")
+            self._wait_log_length(log2, 12 + len(b": permission denied '/st/a'\n"))
+            self.assertEqual(log2.current_failure(), "SillyTavern reported a startup, plugin or filesystem error")
+        finally:
+            os.close(write_fd2)
+            log2.reader.join(timeout=5)
+            pipe2.close()
+        diag2 = log2.diagnostics()
+        self.assertEqual(diag2["matchedMarker"], "eacces")
+        self.assertEqual(diag2["matchedOffset"], 6)
+        self.assertIn("boot: eAcCeS: permission denied '/st/a'", diag2["matchContext"])
+
+        # 3. Genuine token ending right at EOF resolves on EOF with exact offset and context.
+        read_fd3, write_fd3 = os.pipe()
+        pipe3 = os.fdopen(read_fd3, "rb")
+        log3 = supervisor.ServerLog(pipe3)
+        try:
+            os.write(write_fd3, b"fatal EROFS")
+            self._wait_log_length(log3, 11)
+            self.assertIsNone(log3.current_failure())
+        finally:
+            os.close(write_fd3)
+            log3.reader.join(timeout=5)
+            pipe3.close()
+        self.assertEqual(log3.failure, "SillyTavern reported a startup, plugin or filesystem error")
+        diag3 = log3.diagnostics()
+        self.assertEqual(diag3["matchedMarker"], "erofs")
+        self.assertEqual(diag3["matchedOffset"], 6)
+        self.assertEqual(diag3["matchContext"], "fatal EROFS")
+
+    def test_phrase_markers_remain_active(self):
+        for phrase in (
+            b"Read-Only File System",
+            b"Plugin loading failed.",
+            b"A critical error has occurred",
+            b"Uncaught exception:",
+        ):
+            with self.subTest(phrase=phrase):
+                log = self._run_log([b"prefix ", phrase, b" detail\n"])
+                self.assertEqual(log.failure, "SillyTavern reported a startup, plugin or filesystem error")
+                diag = log.diagnostics()
+                self.assertEqual(diag["matchedMarker"], phrase.lower().decode("ascii").rstrip(".:"))
+                self.assertEqual(diag["matchedOffset"], 7)
