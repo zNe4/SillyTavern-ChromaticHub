@@ -137,13 +137,14 @@ Never install the W1 derivative into the ChromaticHub repository or any real Sil
 
 ### Prepare a fresh W1 derivative stage
 
-After independent implementation review and separate owner authorization, run the preparation sequence in an explicitly selected `zsh` session. Set `ro_stage`, `ro_manifest` and `launcher` from the independently verified read-only preparation receipt and reviewed candidate commit. Do not modify `$ro_stage`, reinstall dependencies or hardlink files between stages.
+After independent implementation review and separate owner authorization, run the preparation sequence in an explicitly selected `zsh` session. Set `ro_stage`, `ro_manifest`, `ro_manifest_sha` (from the independently receipted N04 read-only manifest digest) and `launcher` from the verified preparation receipt and reviewed candidate commit. Verify `$ro_manifest` against `$ro_manifest_sha` before deriving the W1 stage. Do not modify `$ro_stage`, reinstall dependencies or hardlink files between stages.
 
 ```zsh
 setopt ERR_EXIT PIPE_FAIL NO_CLOBBER
 umask 077
 inputs="$HOME/.local/state/chromatic-hub/g6-inputs"
 test "$(realpath -- "$inputs")" = "$inputs"
+print -r -- "$ro_manifest_sha  $ro_manifest" | sha256sum -c -
 w1_prep=$(mktemp -d "$inputs/g6-w1-XXXXXXXX")
 w1_stage="$w1_prep/st"
 cp -a --reflink=auto -- "$ro_stage" "$w1_stage"
@@ -187,9 +188,10 @@ sha256sum "$w1_stage/plugins/chromatic-hub/index.mjs" \
 
 ### Complete manifest comparison
 
-Before authorizing W1 execution, compare `$ro_manifest` and `$w1_prep/manifest.json` completely. Every entry, mode, relative symlink and `rootMode` must match identically except for the single expected SHA-256 change on `plugins/chromatic-hub/index.mjs`:
+Before authorizing W1 execution, re-verify `$ro_manifest` against `$ro_manifest_sha` and compare `$ro_manifest` and `$w1_prep/manifest.json` completely. Every entry, mode, relative symlink and `rootMode` must match identically except for the single expected SHA-256 change on `plugins/chromatic-hub/index.mjs`:
 
 ```zsh
+print -r -- "$ro_manifest_sha  $ro_manifest" | sha256sum -c -
 /usr/bin/python3 -I -B - "$ro_manifest" "$w1_prep/manifest.json" <<'PY'
 import json, sys
 
@@ -239,7 +241,7 @@ print -r -- "launcher_exit=$launcher_rc" > "$w1_prep/w1.exit"
 
 - Require exit `0`, `"status": "PASS"`, `"mode": "w1"`, intact pre/post stage manifests and the exact six-event sequence: `boundary`, `node`, `w1_lifetime` (lifetime 1), `w1_stopped`, `w1_lifetime` (lifetime 2), `complete`.
 - Confirm all six UUIDv4 identifiers (`aCardId`, `aCharId`, `aChar2Id`, `aCloneId`, `bCardId`, `bCharId`) are pairwise distinct and preserved across restart; `w1_stopped` matches the end of lifetime 1; and lifetime 2 changes `aStateSha256` on the fresh post-restart mutation while keeping `aCloneStateSha256` and `bStateSha256` identical.
-- Confirm `seededBCharacters` accounts for any bundled SillyTavern character assets seeded by `/api/users/create` from `/st/default/content/index.json` (for example `default_Seraphina.png`), verified against pinned staged content digests and preserved untouched alongside the distinct synthetic avatars (`G6_W1_Shared.png`, `G6_W1_Clone.png`, `G6_W1_Rebind.png`).
+- Confirm `seededBCharacters` accounts completely and exactly for every bundled SillyTavern character and sprite asset mapped to `characters/` by `/st/default/content/index.json` (in pinned `06bde939fb1e9c4c8d8641d810f0a916b5bce127`: `default_Seraphina.png` and `Seraphina/` with all 28 sprite PNGs), verified independently by both the sandboxed supervisor and the host launcher against the verified stage manifest and preserved untouched across both lifetimes alongside the distinct synthetic avatars (`G6_W1_Shared.png`, `G6_W1_Clone.png`, `G6_W1_Rebind.png`).
 - Confirm the controlled synthetic residue step (`.tmp-0123456789abcdef.tmp` in one User A card directory) proves user-wide `503 STORAGE_UNAVAILABLE` lockout on another healthy User A card while User B remains readable and mutable, followed by verified removal of only the exact supervisor-created residue file and immediate User A recovery without restart. This controlled fixture step is not automatic repair or approval for live recovery.
-- All mutating probes are strictly single-shot and serial. Any timed-out or transport-ambiguous mutator fails the attempt immediately (`uncertainMutation: true`) with bounded `storeInventory` and independent `lifecycle` cleanup evidence and **never automatically retries**.
+- All mutating probes are strictly single-shot and serial. Any timed-out, transport-ambiguous, or `WRITE_UNCERTAIN` mutator fails the attempt immediately (`uncertainMutation: true`) with bounded observed `httpStatus`, allowlisted `pluginCode` (never arbitrary response bodies), `storeInventory` and independent `lifecycle` cleanup evidence, and **never automatically retries**. The supervisor source read bound (`SUPERVISOR_SOURCE_LIMIT`, 128 KiB) is separate from the runtime evidence stream bound (`STREAM_LIMIT`, 64 KiB), which remains unchanged.
 - Preserve both the original read-only stage/receipts and the W1 stage, manifest, canary, exit receipt, JSON output and diagnostics pending owner review.

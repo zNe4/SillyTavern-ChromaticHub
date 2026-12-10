@@ -55,6 +55,7 @@ ENV = {
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 MANIFEST_LIMIT = 64 * 1024 * 1024
+SUPERVISOR_SOURCE_LIMIT = 128 * 1024
 STREAM_LIMIT = 64 * 1024
 CASES = ["disabled", "enabled", "multi-user"]
 HTTP_STATUS = [
@@ -493,16 +494,96 @@ def _valid_uuid_map(ids, required_keys):
     )
 
 
-def _valid_seeded_b(seeded):
+def _valid_basename(name):
     return (
-        isinstance(seeded, dict)
-        and all(
-            isinstance(name, str) and bool(name) and "/" not in name and "\\" not in name
-            and name not in (".", "..") and name not in W1_SYNTHETIC_AVATARS
-            and isinstance(digest, str) and bool(SHA256_RE.fullmatch(digest))
-            for name, digest in seeded.items()
-        )
+        isinstance(name, str) and bool(name)
+        and "/" not in name and "\\" not in name
+        and name not in (".", "..")
     )
+
+
+def _valid_seeded_b(seeded):
+    if not isinstance(seeded, dict) or not seeded:
+        return False
+    has_character = False
+    has_sprites = False
+    for name, val in seeded.items():
+        if not (_valid_basename(name) and name not in W1_SYNTHETIC_AVATARS):
+            return False
+        if isinstance(val, str):
+            if not SHA256_RE.fullmatch(val):
+                return False
+            has_character = True
+        elif isinstance(val, dict):
+            if not val:
+                return False
+            if not all(_valid_basename(child) and isinstance(digest, str) and bool(SHA256_RE.fullmatch(digest))
+                       for child, digest in val.items()):
+                return False
+            has_sprites = True
+        else:
+            return False
+    return has_character and has_sprites
+
+
+def expected_w1_seeded(stage_fd, entries):
+    """Derive exact W1 bundled characters-root expectations from the verified stage and manifest."""
+    require("default/scaffold/index.json" not in entries, "unexpected scaffold content index in stage")
+    idx_entry = entries.get("default/content/index.json")
+    require(isinstance(idx_entry, list) and len(idx_entry) == 3 and idx_entry[0] == "file",
+            "missing bundled content index in stage")
+    with descriptor("default", DIR_FLAGS, parent=stage_fd) as def_fd, \
+         descriptor("content", DIR_FLAGS, parent=def_fd) as con_fd:
+        raw = read_regular(con_fd, "index.json", 1 << 20)
+    require(sha(raw) == idx_entry[2], "bundled content index changed from verified manifest")
+    try:
+        index = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refusal("invalid bundled content index JSON") from None
+    require(isinstance(index, list), "bundled content index must be a list")
+
+    expected = {}
+    for item in index:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind not in ("character", "sprites"):
+            continue
+        rel_name = item.get("filename")
+        require(isinstance(rel_name, str) and bool(rel_name)
+                and not rel_name.startswith("/") and "\\" not in rel_name,
+                "invalid bundled content filename")
+        parts = rel_name.split("/")
+        require(all(part not in ("", ".", "..") for part in parts), "unsafe bundled content path")
+        base = parts[-1]
+        require(_valid_basename(base) and base not in W1_SYNTHETIC_AVATARS and base not in expected,
+                "colliding or invalid bundled character target")
+        stage_rel = "default/content/" + rel_name
+        entry = entries.get(stage_rel)
+        if kind == "character":
+            require(isinstance(entry, list) and len(entry) == 3 and entry[0] == "file"
+                    and isinstance(entry[2], str) and bool(SHA256_RE.fullmatch(entry[2])),
+                    "missing or invalid bundled character in stage manifest")
+            expected[base] = entry[2]
+        else:
+            require(isinstance(entry, list) and len(entry) == 2 and entry[0] == "dir",
+                    "missing or invalid bundled sprites directory in stage manifest")
+            prefix = stage_rel + "/"
+            sprites = {}
+            for key in sorted(entries):
+                if not key.startswith(prefix):
+                    continue
+                child = key[len(prefix):]
+                require(_valid_basename(child), "unexpected nested or unsafe sprite path in stage manifest")
+                child_entry = entries[key]
+                require(isinstance(child_entry, list) and len(child_entry) == 3 and child_entry[0] == "file"
+                        and isinstance(child_entry[2], str) and bool(SHA256_RE.fullmatch(child_entry[2])),
+                        "non-regular sprite entry in stage manifest")
+                sprites[child] = child_entry[2]
+            require(bool(sprites), "empty bundled sprites directory in stage manifest")
+            expected[base] = sprites
+    require(_valid_seeded_b(expected), "incomplete bundled characters inventory in stage manifest")
+    return expected
 
 
 def _valid_w1_oracle(oracle, seeded_b):
@@ -522,7 +603,7 @@ def _valid_w1_oracle(oracle, seeded_b):
     )
 
 
-def interpret_events(stdout, probe):
+def interpret_events(stdout, probe, expected_seeded=None):
     events = []
     failure = None
     allowed_events = {"boundary", "node", "case", "w1_lifetime", "w1_stopped", "complete", "failure"}
@@ -570,6 +651,7 @@ def interpret_events(stdout, probe):
                     and life1.get("entrySha256") == W1_PLUGIN_SHA
                     and life1.get("shutdown") == "SIGTERM, exit 0, port released"
                     and _valid_seeded_b(seeded_b)
+                    and (expected_seeded is None or seeded_b == expected_seeded)
                     and _valid_uuid_map(ids1, ("aCardId", "aCharId", "aCloneId", "bCardId", "bCharId"))
                     and life1.get("steps") == W1_LIFE1_STEPS
                     and _valid_w1_oracle(o1, seeded_b)
@@ -600,10 +682,13 @@ def interrupt(_signal, _frame):
 def run_sandbox(args, parent, stage_fd, before, parent_fd, mode="read-only"):
     manifest = read_regular(parent_fd, "manifest.json", MANIFEST_LIMIT)
     require(sha(manifest) == args.manifest_sha256 and manifest == before, "stage manifest differs")
+    expected_seeded = None
+    if mode == "w1":
+        expected_seeded = expected_w1_seeded(stage_fd, json.loads(before)["entries"])
     canary = read_regular(parent_fd, "boundary-canary.txt", 4096)
     require(bool(canary) and sha(canary) == args.canary_sha256, "host canary hash differs")
     with open_directory(str(Path(__file__).parent.absolute())) as script_dir:
-        script = read_regular(script_dir, "supervisor.py", STREAM_LIMIT)
+        script = read_regular(script_dir, "supervisor.py", SUPERVISOR_SOURCE_LIMIT)
     require(sha(script) == args.supervisor_sha256, "reviewed supervisor hash differs")
 
     probe = {
@@ -638,7 +723,7 @@ def run_sandbox(args, parent, stage_fd, before, parent_fd, mode="read-only"):
         with proc.stdout, proc.stderr:
             streams, failure, lifetime_closed = collect(proc, sync_read, 15 * 60)
 
-    events, evidence_failure = interpret_events(streams["stdout"], probe)
+    events, evidence_failure = interpret_events(streams["stdout"], probe, expected_seeded=expected_seeded)
     if proc.returncode != 0:
         failure = failure or "sandbox exited with failure"
     if streams["stderr"]:

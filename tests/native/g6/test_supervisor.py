@@ -867,28 +867,133 @@ class SupervisorTests(unittest.TestCase):
                 with self.assertRaisesRegex(supervisor.CheckFailed, "file changed"):
                     supervisor.read_regular_coherent(dfd, "state.json", supervisor.STATE_MAX_BYTES, expected_mode=0o600)
 
+    def _make_bundled_fixture(self, base, sprite_count=28):
+        content_dir = base / "st-content"
+        scaffold_dir = base / "st-scaffold"
+        sprites_dir = content_dir / "Seraphina"
+        sprites_dir.mkdir(parents=True)
+        scaffold_dir.mkdir(parents=True)
+        (scaffold_dir / "README.md").write_text("scaffold readme", encoding="utf-8")
+        sera = b"synthetic-bundled-seraphina-bytes"
+        (content_dir / "default_Seraphina.png").write_bytes(sera)
+        (content_dir / "default_Seraphina.png").chmod(0o644)
+        sprites_dir.chmod(0o755)
+        sprites = {}
+        for i in range(1, sprite_count + 1):
+            name = f"sprite_{i:02d}.png"
+            raw = f"synthetic-seraphina-sprite-{i:02d}".encode("ascii")
+            p = sprites_dir / name
+            p.write_bytes(raw)
+            p.chmod(0o644)
+            sprites[name] = raw
+        (content_dir / "index.json").write_text(json.dumps([
+            {"type": "settings", "filename": "settings.json"},
+            {"type": "character", "filename": "default_Seraphina.png"},
+            {"type": "sprites", "filename": "Seraphina"},
+        ]), encoding="utf-8")
+        expected = {
+            "default_Seraphina.png": launcher.sha(sera),
+            "Seraphina": {name: launcher.sha(raw) for name, raw in sprites.items()},
+        }
+        return content_dir, scaffold_dir, sera, sprites, expected
+
     def test_load_bundled_characters_handles_types_and_rejects_traversal(self):
         with TemporaryDirectory() as temp:
-            cdir = Path(temp) / "content"
-            (cdir / "characters").mkdir(parents=True)
-            sera = b"synthetic-seraphina-png"
-            other = b"synthetic-other-png"
-            (cdir / "default_Seraphina.png").write_bytes(sera)
-            (cdir / "characters" / "default_Other.png").write_bytes(other)
+            base = Path(temp)
+            cdir, sdir, sera, sprites, expected = self._make_bundled_fixture(base, sprite_count=28)
+            bundled = supervisor.load_bundled_characters(cdir, sdir)
+            self.assertEqual(bundled, expected)
+
+            # Inspecting a user characters dir with ordinary 0755/0644 upstream permissions alongside 0600 synthetic PNGs passes.
+            uroot = base / "user-b"
+            bchars = uroot / "characters"
+            (bchars / "Seraphina").mkdir(parents=True)
+            (bchars / "Seraphina").chmod(0o755)
+            (bchars / "default_Seraphina.png").write_bytes(sera)
+            (bchars / "default_Seraphina.png").chmod(0o644)
+            for name, raw in sprites.items():
+                p = bchars / "Seraphina" / name
+                p.write_bytes(raw)
+                p.chmod(0o644)
+            (bchars / supervisor.W1_AVATAR_SHARED).write_bytes(supervisor.PNG)
+            (bchars / supervisor.W1_AVATAR_SHARED).chmod(0o600)
+            full_expected = {**expected, supervisor.W1_AVATAR_SHARED: supervisor.PNG_SHA}
+            self.assertEqual(supervisor.inspect_characters_dir(uroot, full_expected), full_expected)
+
+            # Missing sprite rejected.
+            (bchars / "Seraphina" / "sprite_28.png").unlink()
+            with self.assertRaisesRegex(supervisor.CheckFailed, "sprites inventory differs"):
+                supervisor.inspect_characters_dir(uroot, full_expected)
+            (bchars / "Seraphina" / "sprite_28.png").write_bytes(sprites["sprite_28.png"])
+
+            # Altered sprite bytes rejected.
+            (bchars / "Seraphina" / "sprite_01.png").write_bytes(b"corrupted-sprite")
+            with self.assertRaisesRegex(supervisor.CheckFailed, "sprite changed"):
+                supervisor.inspect_characters_dir(uroot, full_expected)
+            (bchars / "Seraphina" / "sprite_01.png").write_bytes(sprites["sprite_01.png"])
+
+            # Unexpected extra sprite file rejected.
+            extra = bchars / "Seraphina" / "extra.png"
+            extra.write_bytes(b"extra")
+            with self.assertRaisesRegex(supervisor.CheckFailed, "sprites inventory differs"):
+                supervisor.inspect_characters_dir(uroot, full_expected)
+            extra.unlink()
+
+            # Unexpected top-level entry in characters dir rejected.
+            stray = bchars / "unexpected.png"
+            stray.write_bytes(b"stray")
+            with self.assertRaisesRegex(supervisor.CheckFailed, "characters inventory differs"):
+                supervisor.inspect_characters_dir(uroot, full_expected)
+            stray.unlink()
+
+            # Symlink replacing a sprite rejected via O_NOFOLLOW.
+            (bchars / "Seraphina" / "sprite_02.png").unlink()
+            (bchars / "Seraphina" / "sprite_02.png").symlink_to(bchars / "Seraphina" / "sprite_01.png")
+            with self.assertRaises(OSError):
+                supervisor.inspect_characters_dir(uroot, full_expected)
+            (bchars / "Seraphina" / "sprite_02.png").unlink()
+            (bchars / "Seraphina" / "sprite_02.png").write_bytes(sprites["sprite_02.png"])
+
+            # Unexpected nested subdir inside sprites rejected in both load and inspect.
+            (bchars / "Seraphina" / "nested").mkdir()
+            with self.assertRaisesRegex(supervisor.CheckFailed, "sprites inventory differs"):
+                supervisor.inspect_characters_dir(uroot, full_expected)
+            (bchars / "Seraphina" / "nested").rmdir()
+
+            # Loader rejects unexpected scaffold/index.json, traversal, nested subdir, symlink, hardlink and incomplete index.
+            (sdir / "index.json").write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(supervisor.CheckFailed, "scaffold"):
+                supervisor.load_bundled_characters(cdir, sdir)
+            (sdir / "index.json").unlink()
+
+            (cdir / "Seraphina" / "nested").mkdir()
+            with self.assertRaisesRegex(supervisor.CheckFailed, "bad file"):
+                supervisor.load_bundled_characters(cdir, sdir)
+            (cdir / "Seraphina" / "nested").rmdir()
+
+            hard = base / "hard.png"
+            os.link(cdir / "Seraphina" / "sprite_01.png", hard)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "bad file"):
+                supervisor.load_bundled_characters(cdir, sdir)
+            hard.unlink()
+
+            (cdir / "index.json").write_text(json.dumps([
+                {"type": "character", "filename": "../escape.png"},
+            ]), encoding="utf-8")
+            with self.assertRaisesRegex(supervisor.CheckFailed, "unsafe bundled"):
+                supervisor.load_bundled_characters(cdir, sdir)
+
             (cdir / "index.json").write_text(json.dumps([
                 {"type": "character", "filename": "default_Seraphina.png"},
-                {"type": "characters", "id": "default_Other.png"},
-                {"type": "character", "filename": "../escape.png"},
-                {"type": "settings", "filename": "settings.json"},
             ]), encoding="utf-8")
-            bundled = supervisor.load_bundled_characters(cdir)
-            self.assertEqual(bundled, {
-                "default_Seraphina.png": launcher.sha(sera),
-                "default_Other.png": launcher.sha(other),
-            })
+            with self.assertRaisesRegex(supervisor.CheckFailed, "incomplete bundled"):
+                supervisor.load_bundled_characters(cdir, sdir)
 
-    def _build_fake_st_http(self, root, bundled_seraphina_bytes, *, ignore_residue=False, delete_residue=False):
-        """Pure-Python synthetic ST + ChromaticHub HTTP simulator writing real tmpfs sidecar files."""
+    def _build_fake_st_http(
+        self, root, bundled_seraphina_bytes, bundled_sprites=None, *,
+        ignore_residue=False, ignore_residue_on_mutate=False, delete_residue=False, delete_residue_on_mutate=False,
+    ):
+        """Pure-Python simulator for harness wiring and oracle mechanics (NOT native product conformance)."""
         import itertools
         import uuid
 
@@ -898,9 +1003,8 @@ class SupervisorTests(unittest.TestCase):
         def next_uuid():
             return str(uuid.UUID(int=(0x10000000000040008000000000000000 + next(uuid_seq))))
 
-        def scan_user(handle):
+        def scan_user(handle, *, route):
             uroot = root / handle
-            croot = uroot / "characters"
             hub = uroot / "chromaticHub"
             cards_dir = hub / "cards"
             if not hub.exists():
@@ -913,11 +1017,12 @@ class SupervisorTests(unittest.TestCase):
                     return False, None
                 entries = sorted(x.name for x in d.iterdir())
                 if entries != ["state.json"]:
-                    if delete_residue:
+                    if delete_residue or (delete_residue_on_mutate and route == "mutate"):
                         for x in d.iterdir():
                             if x.name != "state.json":
                                 x.unlink()
-                    if not ignore_residue:
+                    skip_block = ignore_residue or (ignore_residue_on_mutate and route == "mutate")
+                    if not skip_block:
                         return False, None
                 st = json.loads((d / "state.json").read_text(encoding="utf-8"))
                 claims[st["cardId"]] = st
@@ -964,16 +1069,26 @@ class SupervisorTests(unittest.TestCase):
                     bchars = root / h / "characters"
                     bchars.mkdir(parents=True)
                     if bundled_seraphina_bytes is not None:
-                        (bchars / "default_Seraphina.png").write_bytes(bundled_seraphina_bytes)
+                        p = bchars / "default_Seraphina.png"
+                        p.write_bytes(bundled_seraphina_bytes)
+                        p.chmod(0o644)
+                    if bundled_sprites:
+                        sdir = bchars / "Seraphina"
+                        sdir.mkdir(mode=0o755)
+                        sdir.chmod(0o755)
+                        for sname, sraw in bundled_sprites.items():
+                            sp = sdir / sname
+                            sp.write_bytes(sraw)
+                            sp.chmod(0o644)
                     return response(200, {"handle": h})
                 if not self.user:
                     return response(403)
 
-                ok_scan, claims = scan_user(self.user)
+                route = path.removeprefix(supervisor.API)
+                ok_scan, claims = scan_user(self.user, route=route)
                 if not ok_scan:
                     return err_resp(503, "STORAGE_UNAVAILABLE")
                 croot = root / self.user / "characters"
-                route = path.removeprefix(supervisor.API)
 
                 if route == "resolve":
                     av = body["avatar"]
@@ -1056,6 +1171,7 @@ class SupervisorTests(unittest.TestCase):
         return FakeClient
 
     def test_w1_end_to_end_scenario_and_launcher_event_validation_on_tmpfs(self):
+        """Simulator wiring and oracle-mechanics test (distinct from native product qualification)."""
         with TemporaryDirectory() as temp:
             base = Path(temp)
             root = base / "data" / "w1"
@@ -1064,16 +1180,10 @@ class SupervisorTests(unittest.TestCase):
             a_chars.mkdir(parents=True)
             for n in (supervisor.W1_AVATAR_SHARED, supervisor.W1_AVATAR_CLONE, supervisor.W1_AVATAR_REBIND):
                 (a_chars / n).write_bytes(supervisor.PNG)
-            content_dir = base / "st-content"
-            content_dir.mkdir()
-            sera = b"synthetic-bundled-seraphina-bytes"
-            (content_dir / "default_Seraphina.png").write_bytes(sera)
-            (content_dir / "index.json").write_text(
-                json.dumps([{"type": "character", "filename": "default_Seraphina.png"}]), encoding="utf-8"
-            )
+            content_dir, scaffold_dir, sera, sprites, expected_seeded = self._make_bundled_fixture(base, sprite_count=28)
             fake_plugin = base / "index.mjs"
             fake_plugin.write_bytes(b"w1-entry")
-            fake_client_cls = self._build_fake_st_http(root, sera)
+            fake_client_cls = self._build_fake_st_http(root, sera, sprites)
 
             probe = {
                 "mode": "w1",
@@ -1103,6 +1213,7 @@ class SupervisorTests(unittest.TestCase):
                   patch.object(supervisor, "verify_node", side_effect=fake_node),
                   patch.object(supervisor, "prepare_w1_root", return_value=(root, cfg)),
                   patch.object(supervisor, "ST_CONTENT_DIR", content_dir),
+                  patch.object(supervisor, "ST_SCAFFOLD_DIR", scaffold_dir),
                   patch.object(supervisor, "PLUGIN", fake_plugin),
                   patch.object(supervisor, "digest", return_value=supervisor.W1_ENTRY_SHA),
                   patch.object(supervisor, "server", side_effect=fake_server),
@@ -1112,18 +1223,26 @@ class SupervisorTests(unittest.TestCase):
 
             self.assertEqual(code, 0, out.getvalue())
             raw_stream = out.getvalue().encode("ascii")
-            self.assertLess(len(raw_stream), launcher.STREAM_LIMIT // 4)
-            events, failure = launcher.interpret_events(raw_stream, probe)
+            self.assertLess(len(raw_stream), launcher.STREAM_LIMIT // 2)
+            events, failure = launcher.interpret_events(raw_stream, probe, expected_seeded=expected_seeded)
             self.assertIsNone(failure)
             self.assertEqual([e["event"] for e in events],
                              ["boundary", "node", "w1_lifetime", "w1_stopped", "w1_lifetime", "complete"])
-            self.assertEqual(events[2]["seededBCharacters"], {"default_Seraphina.png": launcher.sha(sera)})
-            # Verify bundled Seraphina was preserved untouched in user B's characters dir.
-            self.assertEqual((root / supervisor.USER_B / "characters" / "default_Seraphina.png").read_bytes(), sera)
+            self.assertEqual(events[2]["seededBCharacters"], expected_seeded)
+            # Verify bundled character and all 28 sprites were preserved untouched in user B's characters dir.
+            b_chars = root / supervisor.USER_B / "characters"
+            self.assertEqual((b_chars / "default_Seraphina.png").read_bytes(), sera)
+            for sname, sraw in sprites.items():
+                self.assertEqual((b_chars / "Seraphina" / sname).read_bytes(), sraw)
 
     def test_w1_residue_failure_paths_fail_closed(self):
-        for mode, flag in (("ignored residue", {"ignore_residue": True}),
-                           ("auto-deleted residue", {"delete_residue": True})):
+        cases = (
+            ("ignored residue on resolve", {"ignore_residue": True}, "aResidueResolveOther", 200, True),
+            ("ignored residue on mutate", {"ignore_residue_on_mutate": True}, "aResidueMutateOther", 200, True),
+            ("auto-deleted residue on resolve", {"delete_residue": True}, "aResidueMutateOther", 200, False),
+            ("auto-deleted residue on mutate", {"delete_residue_on_mutate": True}, None, None, False),
+        )
+        for mode, flag, expected_step, expected_status, residue_must_remain in cases:
             with self.subTest(mode=mode), TemporaryDirectory() as temp:
                 base = Path(temp)
                 root = base / "data" / "w1"
@@ -1131,10 +1250,88 @@ class SupervisorTests(unittest.TestCase):
                 a_chars.mkdir(parents=True)
                 for n in (supervisor.W1_AVATAR_SHARED, supervisor.W1_AVATAR_CLONE, supervisor.W1_AVATAR_REBIND):
                     (a_chars / n).write_bytes(supervisor.PNG)
-                fake_client_cls = self._build_fake_st_http(root, None, **flag)
+                _cdir, _sdir, sera, sprites, expected_seeded = self._make_bundled_fixture(base, sprite_count=3)
+                fake_client_cls = self._build_fake_st_http(root, sera, sprites, **flag)
+                ctx = {}
                 with (patch.object(supervisor, "Client", fake_client_cls),
-                      self.assertRaises(supervisor.CheckFailed)):
-                    supervisor.run_w1_lifetime1(root, {}, {})
+                      self.assertRaises(supervisor.CheckFailed) as raised):
+                    supervisor.run_w1_lifetime1(root, expected_seeded, ctx)
+                err = raised.exception
+                self.assertEqual(ctx, {})
+                cards_dir = root / supervisor.USER_A / "chromaticHub" / "cards"
+                residue_files = list(cards_dir.glob(f"*/{supervisor.W1_RESIDUE_NAME}"))
+                if expected_step is not None:
+                    self.assertEqual(err.details.get("step"), expected_step)
+                    self.assertEqual(err.details.get("httpStatus"), expected_status)
+                else:
+                    self.assertIn("bad card dir", str(err))
+                if residue_must_remain:
+                    self.assertEqual(len(residue_files), 1)
+                    self.assertEqual(residue_files[0].read_bytes(), supervisor.W1_RESIDUE_BYTES)
+                else:
+                    self.assertEqual(residue_files, [])
+
+    def test_w1_unexpected_plugin_response_and_write_uncertain_diagnostics(self):
+        # Recognized plugin error code and HTTP status retained; arbitrary message/body never exported.
+        secret = "SENSITIVE_PRIVATE_BODY_TOKEN"
+        resp_500 = response(500, {"ok": False, "code": "INTERNAL_ERROR", "message": secret, "recoverable": False}, cache=True)
+        with self.assertRaises(supervisor.CheckFailed) as err_500:
+            supervisor.expect_plugin_ok("aMutateAdd", resp_500)
+        self.assertEqual(err_500.exception.details, {
+            "step": "aMutateAdd", "httpStatus": 500, "pluginCode": "INTERNAL_ERROR",
+        })
+        self.assertNotIn(secret, str(err_500.exception))
+        self.assertNotIn("uncertainMutation", err_500.exception.details)
+
+        # Unrecognized codes are never exported.
+        resp_weird = response(418, {"ok": False, "code": "UNRECOGNIZED_SECRET_CODE", "message": secret}, cache=True)
+        with self.assertRaises(supervisor.CheckFailed) as err_weird:
+            supervisor.expect_plugin_error("aResidueResolveOther", resp_weird, 503, "STORAGE_UNAVAILABLE", recoverable=False)
+        self.assertEqual(err_weird.exception.details, {"step": "aResidueResolveOther", "httpStatus": 418})
+        self.assertNotIn("UNRECOGNIZED_SECRET_CODE", str(err_weird.exception))
+        self.assertNotIn(secret, str(err_weird.exception))
+
+        # Received 503 WRITE_UNCERTAIN marks uncertainMutation=True, never retries, and captures storeInventory + cleanup.
+        with TemporaryDirectory() as temp:
+            root = Path(temp) / "w1"
+            cid = "11111111-1111-4111-8111-111111111111"
+            cdir = root / supervisor.USER_A / "chromaticHub" / "cards" / cid
+            cdir.mkdir(parents=True)
+            (cdir / "state.json").write_bytes(b"{}")
+            (cdir / "state.json").chmod(0o600)
+
+            client = Mock()
+            client.request.return_value = response(
+                503, {"ok": False, "code": "WRITE_UNCERTAIN", "message": secret, "recoverable": False}, cache=True,
+            )
+            proc, _wfd, close_write, _kill = self._fake_process(initial_output=b"ready\n", term_exit=0)
+            details = {}
+            try:
+                with (patch.object(supervisor, "process_scope"),
+                      patch.object(supervisor, "port_released"),
+                      patch.object(supervisor, "check_descriptors"),
+                      patch.object(supervisor, "wait_ready"),
+                      patch.object(supervisor.subprocess, "Popen", return_value=proc)):
+                    with self.assertRaises(supervisor.CheckFailed) as phase_err:
+                        supervisor.run_w1_server_phase(
+                            root, Path("/work/config/w1.yaml"), details,
+                            lambda: supervisor.expect_plugin_ok(
+                                "aMutateAdd",
+                                supervisor.send_mutator(client, "aMutateAdd", supervisor.API + "mutate", {}, root),
+                            ),
+                        )
+            finally:
+                close_write()
+            self.assertEqual(client.request.call_count, 1)
+            d = phase_err.exception.details
+            self.assertEqual(d["step"], "aMutateAdd")
+            self.assertEqual(d["httpStatus"], 503)
+            self.assertEqual(d["pluginCode"], "WRITE_UNCERTAIN")
+            self.assertTrue(d["uncertainMutation"])
+            self.assertIn(cid, d["storeInventory"][supervisor.USER_A]["cards"])
+            self.assertTrue(d["lifecycle"]["gracefulShutdown"])
+            self.assertTrue(d["lifecycle"]["cleanupOk"])
+            self.assertNotIn(secret, json.dumps(d))
 
     def test_uncertain_mutator_timeout_never_retries_and_records_inventory_and_cleanup(self):
         with TemporaryDirectory() as temp:

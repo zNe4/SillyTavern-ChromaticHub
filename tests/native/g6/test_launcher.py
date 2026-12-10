@@ -241,7 +241,18 @@ class LauncherTests(unittest.TestCase):
         import supervisor
 
         script_path = Path(launcher.__file__).with_name("supervisor.py")
-        self.assertLessEqual(script_path.stat().st_size, launcher.STREAM_LIMIT)
+        self.assertEqual(launcher.SUPERVISOR_SOURCE_LIMIT, 128 * 1024)
+        self.assertEqual(launcher.STREAM_LIMIT, 64 * 1024)
+        self.assertLessEqual(script_path.stat().st_size, launcher.SUPERVISOR_SOURCE_LIMIT)
+
+        # Verify source admission accepts up to SUPERVISOR_SOURCE_LIMIT and rejects larger files.
+        with TemporaryDirectory() as tmp_src, launcher.open_directory(tmp_src) as sfd:
+            (Path(tmp_src) / "ok.py").write_bytes(b"x" * launcher.SUPERVISOR_SOURCE_LIMIT)
+            (Path(tmp_src) / "too_big.py").write_bytes(b"x" * (launcher.SUPERVISOR_SOURCE_LIMIT + 1))
+            self.assertEqual(len(launcher.read_regular(sfd, "ok.py", launcher.SUPERVISOR_SOURCE_LIMIT)),
+                             launcher.SUPERVISOR_SOURCE_LIMIT)
+            with self.assertRaisesRegex(launcher.Refusal, "exceeds its size limit"):
+                launcher.read_regular(sfd, "too_big.py", launcher.SUPERVISOR_SOURCE_LIMIT)
 
         # Build worst-case bounded startup diagnostics (adversarial escape-heavy output) plus lifecycle.
         read_fd, write_fd = os.pipe()
@@ -373,37 +384,132 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaises(SystemExit), patch.object(launcher.sys, "stderr", io.StringIO()):
             launcher.main(["--manifest", "--manifest-w1", "--stage", "/x/st"])
 
-        before = b"w1-manifest"
-        script = b"supervisor"
-        canary = b"synthetic canary"
-        args = SimpleNamespace(stage="/synthetic/st", manifest_sha256=launcher.sha(before),
-                               supervisor_sha256=launcher.sha(script),
-                               canary_sha256=launcher.sha(canary), node_sha256="node")
-        with TemporaryDirectory() as temp, launcher.open_directory(temp) as fd:
-            with ExitStack() as stack:
-                stack.enter_context(patch.object(launcher, "read_regular",
-                                                 side_effect=(before, canary, script, canary)))
-                for name, value in (("require_open_path", None), ("host_mountpoints", []),
-                                    ("check_usr", [1, 2]), ("verify_runtime", {}),
-                                    ("interpret_events", ([], None))):
-                    stack.enter_context(patch.object(launcher, name, return_value=value))
-                sm = stack.enter_context(patch.object(launcher, "stage_manifest", return_value=before))
-                stack.enter_context(patch.object(launcher, "collect", return_value=(
-                    {"stdout": b"", "stderr": b""}, None, True)))
-                fake = SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO(), returncode=0)
-                out = stack.enter_context(redirect_stdout(io.StringIO()))
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "default" / "content" / "Seraphina").mkdir(parents=True)
+            (base / "default" / "scaffold").mkdir(parents=True)
+            (base / "default" / "scaffold" / "README.md").write_text("scaffold", encoding="utf-8")
+            sera = b"synthetic-seraphina"
+            joy = b"synthetic-joy"
+            (base / "default" / "content" / "default_Seraphina.png").write_bytes(sera)
+            (base / "default" / "content" / "Seraphina" / "joy.png").write_bytes(joy)
+            (base / "default" / "content" / "index.json").write_text(json.dumps([
+                {"type": "character", "filename": "default_Seraphina.png"},
+                {"type": "sprites", "filename": "Seraphina"},
+            ]), encoding="utf-8")
+            with launcher.open_directory(temp) as fd:
+                entries = launcher.scan_stage(fd)
+                before = launcher.encode({"rootMode": 0o755, "entries": entries})
+                script = b"supervisor"
+                canary = b"synthetic canary"
+                (base / "manifest.json").write_bytes(before)
+                (base / "boundary-canary.txt").write_bytes(canary)
+                args = SimpleNamespace(stage="/synthetic/st", manifest_sha256=launcher.sha(before),
+                                       supervisor_sha256=launcher.sha(script),
+                                       canary_sha256=launcher.sha(canary), node_sha256="node")
+                real_read_regular = launcher.read_regular
+                seen_limits = []
 
-                def spawn(argv, **_kwargs):
-                    probe = json.loads(argv[-1])
-                    self.assertEqual(probe["mode"], "w1")
-                    return fake
+                def tracked_read_regular(dir_fd, name, limit):
+                    seen_limits.append((name, limit))
+                    if name == "supervisor.py":
+                        return script
+                    return real_read_regular(dir_fd, name, limit)
 
-                with patch.object(launcher.subprocess, "Popen", side_effect=spawn):
-                    self.assertEqual(launcher.run_sandbox(args, "/synthetic", fd, before, fd, mode="w1"), 0)
-                sm.assert_called_once_with(fd, "/synthetic/st", "w1")
-                parsed = json.loads(out.getvalue())
-                self.assertEqual(parsed["mode"], "w1")
-                self.assertEqual(parsed["status"], "PASS")
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(launcher, "read_regular", side_effect=tracked_read_regular))
+                    for name, value in (("require_open_path", None), ("host_mountpoints", []),
+                                        ("check_usr", [1, 2]), ("verify_runtime", {})):
+                        stack.enter_context(patch.object(launcher, name, return_value=value))
+                    interp = stack.enter_context(patch.object(launcher, "interpret_events", return_value=([], None)))
+                    sm = stack.enter_context(patch.object(launcher, "stage_manifest", return_value=before))
+                    stack.enter_context(patch.object(launcher, "collect", return_value=(
+                        {"stdout": b"", "stderr": b""}, None, True)))
+                    fake = SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO(), returncode=0)
+                    out = stack.enter_context(redirect_stdout(io.StringIO()))
+
+                    def spawn(argv, **_kwargs):
+                        probe = json.loads(argv[-1])
+                        self.assertEqual(probe["mode"], "w1")
+                        self.assertNotIn("expectedSeeded", probe)
+                        return fake
+
+                    with patch.object(launcher.subprocess, "Popen", side_effect=spawn):
+                        self.assertEqual(launcher.run_sandbox(args, "/synthetic", fd, before, fd, mode="w1"), 0)
+                    sm.assert_called_once_with(fd, "/synthetic/st", "w1")
+                    self.assertIn(("supervisor.py", launcher.SUPERVISOR_SOURCE_LIMIT), seen_limits)
+                    expected_seeded = {
+                        "default_Seraphina.png": launcher.sha(sera),
+                        "Seraphina": {"joy.png": launcher.sha(joy)},
+                    }
+                    self.assertEqual(interp.call_args.kwargs["expected_seeded"], expected_seeded)
+                    parsed = json.loads(out.getvalue())
+                    self.assertEqual(parsed["mode"], "w1")
+                    self.assertEqual(parsed["status"], "PASS")
+
+    def test_expected_w1_seeded_derives_character_and_sprites_and_rejects_defects(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            con = base / "default" / "content"
+            (con / "Seraphina").mkdir(parents=True)
+            (base / "default" / "scaffold").mkdir(parents=True)
+            (base / "default" / "scaffold" / "README.md").write_text("ok", encoding="utf-8")
+            sera = b"synthetic-seraphina"
+            (con / "default_Seraphina.png").write_bytes(sera)
+            sprites = {}
+            for i in range(1, 29):
+                name = f"sprite_{i:02d}.png"
+                raw = f"sprite-{i}".encode("ascii")
+                (con / "Seraphina" / name).write_bytes(raw)
+                sprites[name] = launcher.sha(raw)
+            index_items = [
+                {"type": "settings", "filename": "settings.json"},
+                {"type": "character", "filename": "default_Seraphina.png"},
+                {"type": "sprites", "filename": "Seraphina"},
+            ]
+            (con / "index.json").write_text(json.dumps(index_items), encoding="utf-8")
+            with launcher.open_directory(temp) as sfd:
+                entries = launcher.scan_stage(sfd)
+                self.assertEqual(launcher.expected_w1_seeded(sfd, entries), {
+                    "default_Seraphina.png": launcher.sha(sera),
+                    "Seraphina": sprites,
+                })
+
+                # Unexpected scaffold index rejected.
+                with self.assertRaisesRegex(launcher.Refusal, "scaffold"):
+                    launcher.expected_w1_seeded(sfd, {**entries, "default/scaffold/index.json": ["file", 0o644, "0" * 64]})
+                # Manifest digest mismatch for index.json rejected.
+                with self.assertRaisesRegex(launcher.Refusal, "index changed"):
+                    launcher.expected_w1_seeded(sfd, {**entries, "default/content/index.json": ["file", 0o644, "0" * 64]})
+                # Missing sprite dir rejected.
+                no_sprites = {k: v for k, v in entries.items() if not k.startswith("default/content/Seraphina/")}
+                with self.assertRaisesRegex(launcher.Refusal, "empty bundled sprites"):
+                    launcher.expected_w1_seeded(sfd, no_sprites)
+                # Nested subdirectory inside sprites rejected.
+                nested = {**entries, "default/content/Seraphina/nested": ["dir", 0o755],
+                          "default/content/Seraphina/nested/x.png": ["file", 0o644, "1" * 64]}
+                with self.assertRaisesRegex(launcher.Refusal, "non-regular sprite|nested"):
+                    launcher.expected_w1_seeded(sfd, nested)
+                # Symlink inside sprites rejected.
+                linked = {**entries, "default/content/Seraphina/link.png": ["link", "sprite_01.png"]}
+                with self.assertRaisesRegex(launcher.Refusal, "non-regular sprite"):
+                    launcher.expected_w1_seeded(sfd, linked)
+
+            # Character-only index (missing sprites) rejected.
+            (con / "index.json").write_text(json.dumps([
+                {"type": "character", "filename": "default_Seraphina.png"},
+            ]), encoding="utf-8")
+            with launcher.open_directory(temp) as sfd:
+                with self.assertRaisesRegex(launcher.Refusal, "incomplete bundled"):
+                    launcher.expected_w1_seeded(sfd, launcher.scan_stage(sfd))
+
+            # Traversal path rejected.
+            (con / "index.json").write_text(json.dumps([
+                {"type": "character", "filename": "../escape.png"},
+            ]), encoding="utf-8")
+            with launcher.open_directory(temp) as sfd:
+                with self.assertRaisesRegex(launcher.Refusal, "unsafe bundled"):
+                    launcher.expected_w1_seeded(sfd, launcher.scan_stage(sfd))
 
     def _valid_w1_fixture(self):
         probe = {
@@ -421,17 +527,20 @@ class LauncherTests(unittest.TestCase):
             "bCharId": "55555555-5555-4555-8555-555555555555",
         }
         ids2 = {**ids1, "aChar2Id": "66666666-6666-4666-8666-666666666666"}
-        seeded_b = {"default_Seraphina.png": "a" * 64}
+        seeded_b = {
+            "default_Seraphina.png": "a" * 64,
+            "Seraphina": {f"sprite_{i:02d}.png": f"{i:064x}" for i in range(1, 29)},
+        }
         oracle1 = {
             "aStateSha256": "1" * 64,
             "aCloneStateSha256": "2" * 64,
             "bStateSha256": "3" * 64,
             "aCharacters": {launcher.W1_AVATAR_CLONE: launcher.PNG_SHA, launcher.W1_AVATAR_REBIND: launcher.PNG_SHA},
-            "bCharacters": {**seeded_b, launcher.W1_AVATAR_SHARED: launcher.PNG_SHA,
+            "bCharacters": {**copy.deepcopy(seeded_b), launcher.W1_AVATAR_SHARED: launcher.PNG_SHA,
                             launcher.W1_AVATAR_REBIND: launcher.PNG_SHA},
             "residueCleared": True,
         }
-        oracle2 = {**oracle1, "aStateSha256": "4" * 64}
+        oracle2 = {**copy.deepcopy(oracle1), "aStateSha256": "4" * 64}
         events = [
             {"event": "boundary", "mode": "w1",
              "namespaces": {name: f"{name}:[2]" for name in launcher.NAMESPACES},
@@ -442,7 +551,8 @@ class LauncherTests(unittest.TestCase):
             {"event": "w1_lifetime", "lifetime": 1, "entrySha256": launcher.W1_PLUGIN_SHA,
              "ids": ids1, "steps": copy.deepcopy(launcher.W1_LIFE1_STEPS), "seededBCharacters": seeded_b,
              "oracle": oracle1, "shutdown": "SIGTERM, exit 0, port released"},
-            {"event": "w1_stopped", "entrySha256": launcher.W1_PLUGIN_SHA, "ids": ids1, "oracle": oracle1},
+            {"event": "w1_stopped", "entrySha256": launcher.W1_PLUGIN_SHA, "ids": ids1,
+             "oracle": copy.deepcopy(oracle1)},
             {"event": "w1_lifetime", "lifetime": 2, "entrySha256": launcher.W1_PLUGIN_SHA,
              "ids": ids2, "steps": copy.deepcopy(launcher.W1_LIFE2_STEPS),
              "oracle": oracle2, "shutdown": "SIGTERM, exit 0, port released"},
@@ -455,9 +565,10 @@ class LauncherTests(unittest.TestCase):
             return b"\n".join(map(launcher.encode, items)) + b"\n"
 
         probe, events = self._valid_w1_fixture()
+        expected_seeded = copy.deepcopy(events[2]["seededBCharacters"])
         stream = enc(events)
-        self.assertLess(len(stream), launcher.STREAM_LIMIT // 4)
-        self.assertIsNone(launcher.interpret_events(stream, probe)[1])
+        self.assertLess(len(stream), launcher.STREAM_LIMIT // 2)
+        self.assertIsNone(launcher.interpret_events(stream, probe, expected_seeded=expected_seeded)[1])
 
         # Cross-mode rejection: W1 events fail under read-only probe.
         ro_probe = {k: v for k, v in probe.items() if k != "mode"}
@@ -468,6 +579,14 @@ class LauncherTests(unittest.TestCase):
             p, ev = self._valid_w1_fixture()
             mutate_fn(ev)
             return p, enc(ev)
+
+        def set_seeded(ev, new_seeded):
+            ev[2]["seededBCharacters"] = copy.deepcopy(new_seeded)
+            b_chars = {**copy.deepcopy(new_seeded), launcher.W1_AVATAR_SHARED: launcher.PNG_SHA,
+                       launcher.W1_AVATAR_REBIND: launcher.PNG_SHA}
+            ev[2]["oracle"]["bCharacters"] = copy.deepcopy(b_chars)
+            ev[3]["oracle"]["bCharacters"] = copy.deepcopy(b_chars)
+            ev[4]["oracle"]["bCharacters"] = copy.deepcopy(b_chars)
 
         bad_cases = (
             ("shipping pin in boundary", lambda e: e[0].update({"entrySha256": launcher.PLUGIN_SHA})),
@@ -482,6 +601,11 @@ class LauncherTests(unittest.TestCase):
             ("post-restart digest unchanged", lambda e: e[4]["oracle"].update({"aStateSha256": e[2]["oracle"]["aStateSha256"]})),
             ("clone digest changed on restart", lambda e: e[4]["oracle"].update({"aCloneStateSha256": "e" * 64})),
             ("residue not cleared", lambda e: e[2]["oracle"].update({"residueCleared": False})),
+            ("empty seededBCharacters", lambda e: set_seeded(e, {})),
+            ("character-only seededBCharacters", lambda e: set_seeded(e, {"default_Seraphina.png": "a" * 64})),
+            ("empty sprites dir in seededBCharacters", lambda e: set_seeded(e, {"default_Seraphina.png": "a" * 64, "Seraphina": {}})),
+            ("nested dict in sprites", lambda e: set_seeded(e, {"default_Seraphina.png": "a" * 64, "Seraphina": {"sub": {"x.png": "b" * 64}}})),
+            ("missing sprite in life2 oracle", lambda e: e[4]["oracle"]["bCharacters"]["Seraphina"].pop("sprite_01.png")),
             ("seeded avatar collides with synthetic", lambda e: e[2]["seededBCharacters"].update({launcher.W1_AVATAR_SHARED: "a" * 64})),
             ("bad shutdown", lambda e: e[4].update({"shutdown": "SIGKILL"})),
             ("wrong complete pin", lambda e: e[5].update({"entrySha256": launcher.PLUGIN_SHA})),
@@ -490,6 +614,23 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(case=label):
                 p, raw = mutated(fn)
                 self.assertIsNotNone(launcher.interpret_events(raw, p)[1])
+
+        # Exact expected_seeded comparison rejects missing or altered sprite even when shape is valid.
+        for label, fn in (
+            ("missing one sprite vs expected_seeded",
+             lambda e: set_seeded(e, {
+                 "default_Seraphina.png": "a" * 64,
+                 "Seraphina": {k: v for k, v in e[2]["seededBCharacters"]["Seraphina"].items() if k != "sprite_28.png"},
+             })),
+            ("altered sprite digest vs expected_seeded",
+             lambda e: set_seeded(e, {
+                 "default_Seraphina.png": "a" * 64,
+                 "Seraphina": {**e[2]["seededBCharacters"]["Seraphina"], "sprite_01.png": "f" * 64},
+             })),
+        ):
+            with self.subTest(case=label):
+                p, raw = mutated(fn)
+                self.assertIsNotNone(launcher.interpret_events(raw, p, expected_seeded=expected_seeded)[1])
 
         # Worst-case W1 structured failure stream (lifetime 1 + stopped + failure with
         # maximal startupDiagnostics + lifecycle + storeInventory + uncertainMutation)

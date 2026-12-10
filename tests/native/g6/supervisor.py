@@ -53,9 +53,21 @@ USER_B_NAME = "G6 W1 User B"
 W1_AVATAR_SHARED = "G6_W1_Shared.png"
 W1_AVATAR_CLONE = "G6_W1_Clone.png"
 W1_AVATAR_REBIND = "G6_W1_Rebind.png"
+W1_SYNTHETIC_AVATARS = frozenset((W1_AVATAR_SHARED, W1_AVATAR_CLONE, W1_AVATAR_REBIND))
 W1_RESIDUE_NAME = ".tmp-0123456789abcdef.tmp"
 W1_RESIDUE_BYTES = b'{"synthetic":"g6-w1-residue"}'
 ST_CONTENT_DIR = Path("/st/default/content")
+ST_SCAFFOLD_DIR = Path("/st/default/scaffold")
+MAX_SPRITE_ENTRIES = 256
+PLUGIN_ERROR_CODES = frozenset((
+    "INVALID_REQUEST", "INVALID_CONTEXT", "INVALID_AVATAR", "INVALID_CARD_ID",
+    "CARD_NOT_FOUND", "STATE_NOT_FOUND", "ALREADY_BOUND", "ASSOCIATION_CONFLICT",
+    "REVISION_CONFLICT", "STALE_CARD_LOCATOR", "DUPLICATE_NOT_RENAME",
+    "STORAGE_UNAVAILABLE", "WRITE_FAILED", "WRITE_UNCERTAIN", "OPERATION_CANCELLED",
+    "INVALID_SCHEMA", "BYTE_LIMIT_EXCEEDED", "UNSUPPORTED_VERSION",
+    "WRITES_DISABLED", "HTTP_DISABLED", "SERVICE_CLOSING", "SERVICE_BUSY",
+    "UNSUPPORTED_MEDIA_TYPE", "MUTATIONS_LOCKED", "INTERNAL_ERROR",
+))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 STATE_MAX_BYTES = 307200
@@ -1089,36 +1101,75 @@ def inspect_sidecar_store(user_root, expected_cards, *, residue=None):
             return obs
 
 
-def inspect_characters_dir(user_root, expected_files):
+def inspect_characters_dir(user_root, expected_entries):
     with open_dir_nofollow(user_root) as ufd, descriptor("characters", DIR_FLAGS, parent=ufd) as cfd:
-        require(sorted(os.listdir(cfd)) == sorted(expected_files), "characters inventory differs")
-        for n in sorted(expected_files):
-            require(read_regular_coherent(cfd, n, CHAR_MAX_BYTES)[1] == expected_files[n], f"character changed: {n}")
-        return {n: expected_files[n] for n in sorted(expected_files)}
+        require(sorted(os.listdir(cfd)) == sorted(expected_entries), "characters inventory differs")
+        observed = {}
+        for name in sorted(expected_entries):
+            expected = expected_entries[name]
+            if isinstance(expected, str):
+                require(read_regular_coherent(cfd, name, CHAR_MAX_BYTES)[1] == expected,
+                        f"character changed: {name}")
+                observed[name] = expected
+            elif isinstance(expected, dict):
+                with descriptor(name, DIR_FLAGS, parent=cfd) as sfd:
+                    require(sorted(os.listdir(sfd)) == sorted(expected),
+                            f"sprites inventory differs: {name}")
+                    sprites = {}
+                    for child in sorted(expected):
+                        require(read_regular_coherent(sfd, child, CHAR_MAX_BYTES)[1] == expected[child],
+                                f"sprite changed: {name}/{child}")
+                        sprites[child] = expected[child]
+                    observed[name] = sprites
+            else:
+                raise CheckFailed(f"invalid expected character entry: {name}")
+        return observed
 
 
-def load_bundled_characters(content_dir=None):
+def load_bundled_characters(content_dir=None, scaffold_dir=None):
+    scaf = ST_SCAFFOLD_DIR if scaffold_dir is None else scaffold_dir
+    try:
+        with open_dir_nofollow(scaf) as sfd:
+            require("index.json" not in os.listdir(sfd), "unexpected scaffold content index")
+    except FileNotFoundError:
+        pass
+
     out = {}
     with open_dir_nofollow(ST_CONTENT_DIR if content_dir is None else content_dir) as cfd:
-        entries = json.loads(read_regular_coherent(cfd, "index.json", 1 << 20)[0].decode())
+        entries = json.loads(read_regular_coherent(cfd, "index.json", 1 << 20)[0].decode("utf-8"))
         require(isinstance(entries, list), "bad content index")
-        for it in entries:
-            if not isinstance(it, dict) or it.get("type") not in ("character", "characters"):
+        for item in entries:
+            if not isinstance(item, dict):
                 continue
-            rel = it.get("filename") if isinstance(it.get("filename"), str) else it.get("id")
-            parts = rel.split("/") if isinstance(rel, str) and rel and rel[0] != "/" and "\\" not in rel else []
-            if not parts or any(p in ("", ".", "..") for p in parts):
+            kind = item.get("type")
+            if kind not in ("character", "sprites"):
                 continue
-            for cand in ((parts,) if len(parts) > 1 else (parts, ["characters", parts[0]])):
-                try:
-                    with ExitStack() as sk:
-                        cur = cfd
-                        for seg in cand[:-1]:
-                            cur = sk.enter_context(descriptor(seg, DIR_FLAGS, parent=cur))
-                        out[cand[-1]] = read_regular_coherent(cur, cand[-1], CHAR_MAX_BYTES)[1]
-                        break
-                except FileNotFoundError:
-                    pass
+            rel = item.get("filename")
+            require(isinstance(rel, str) and bool(rel) and not rel.startswith("/") and "\\" not in rel,
+                    "invalid bundled content filename")
+            parts = rel.split("/")
+            require(all(part not in ("", ".", "..") for part in parts), "unsafe bundled content path")
+            base = parts[-1]
+            require(base not in W1_SYNTHETIC_AVATARS and base not in out,
+                    f"colliding bundled character target: {base}")
+            with ExitStack() as stack:
+                cur = cfd
+                for seg in parts[:-1]:
+                    cur = stack.enter_context(descriptor(seg, DIR_FLAGS, parent=cur))
+                if kind == "character":
+                    out[base] = read_regular_coherent(cur, base, CHAR_MAX_BYTES)[1]
+                else:
+                    with descriptor(base, DIR_FLAGS, parent=cur) as sfd:
+                        children = sorted(os.listdir(sfd))
+                        require(1 <= len(children) <= MAX_SPRITE_ENTRIES,
+                                f"invalid bundled sprites count: {base}")
+                        out[base] = {
+                            child: read_regular_coherent(sfd, child, CHAR_MAX_BYTES)[1]
+                            for child in children
+                        }
+    require(any(isinstance(v, str) for v in out.values())
+            and any(isinstance(v, dict) for v in out.values()),
+            "incomplete bundled characters index")
     return out
 
 
@@ -1170,24 +1221,66 @@ def prepare_w1_root():
     return root, cfg
 
 
+def _parse_plugin_code(parsed):
+    if isinstance(parsed, dict):
+        code = parsed.get("code")
+        if isinstance(code, str) and code in PLUGIN_ERROR_CODES:
+            return code
+    return None
+
+
+def _fail_plugin_response(lbl, status, code, reason):
+    details = {"step": lbl, "httpStatus": status}
+    if code is not None:
+        details["pluginCode"] = code
+    if code == "WRITE_UNCERTAIN":
+        details["uncertainMutation"] = True
+    suffix = f"HTTP {status} {code}" if code else f"HTTP {status}"
+    raise CheckFailed(f"{lbl} {reason} ({suffix})", **details)
+
+
 def expect_plugin_ok(lbl, resp, exp=None):
     st, hdr, body = resp
-    require(st == 200 and hdr.get_all("Cache-Control") == ["no-store"], f"{lbl} bad status/header")
-    d = json.loads(body)
-    require(exp is None or d == exp, f"{lbl} unexpected JSON")
-    return d
+    parsed = None
+    json_ok = False
+    try:
+        parsed = json.loads(body)
+        json_ok = True
+    except (UnicodeDecodeError, ValueError):
+        pass
+    code = _parse_plugin_code(parsed)
+    if st != 200 or hdr.get_all("Cache-Control") != ["no-store"]:
+        _fail_plugin_response(lbl, st, code, "bad status/header")
+    if not json_ok:
+        _fail_plugin_response(lbl, st, None, "invalid JSON")
+    if exp is not None and parsed != exp:
+        _fail_plugin_response(lbl, st, code, "unexpected JSON")
+    return parsed
 
 
 def expect_plugin_error(lbl, resp, exp_st, exp_code, *, recoverable):
     st, hdr, body = resp
-    require(st == exp_st and hdr.get_all("Cache-Control") == ["no-store"], f"{lbl} bad error")
-    d = json.loads(body)
-    det, rk = (d.get("details") if isinstance(d, dict) else None), {"ok", "code", "message", "recoverable"}
-    require(isinstance(d, dict) and rk <= set(d) <= (rk | {"details"})
-            and d["ok"] is False and d["code"] == exp_code and d["recoverable"] is recoverable
-            and isinstance(d["message"], str)
-            and ("details" not in d or (isinstance(det, dict) and set(det) == {"reason"}
-                                        and isinstance(det["reason"], str))), f"{lbl} bad envelope")
+    parsed = None
+    json_ok = False
+    try:
+        parsed = json.loads(body)
+        json_ok = True
+    except (UnicodeDecodeError, ValueError):
+        pass
+    code = _parse_plugin_code(parsed)
+    if st != exp_st or hdr.get_all("Cache-Control") != ["no-store"]:
+        _fail_plugin_response(lbl, st, code, "bad error status/header")
+    det = parsed.get("details") if isinstance(parsed, dict) else None
+    rk = {"ok", "code", "message", "recoverable"}
+    valid = (
+        json_ok and isinstance(parsed, dict) and rk <= set(parsed) <= (rk | {"details"})
+        and parsed["ok"] is False and parsed["code"] == exp_code
+        and parsed["recoverable"] is recoverable and isinstance(parsed["message"], str)
+        and ("details" not in parsed or (isinstance(det, dict) and set(det) == {"reason"}
+                                         and isinstance(det["reason"], str)))
+    )
+    if not valid:
+        _fail_plugin_response(lbl, st, code, "bad error envelope")
     return {"status": st, "code": exp_code, "recoverable": recoverable, "noStore": True}
 
 
@@ -1286,13 +1379,8 @@ def run_w1_lifetime1(root, bundled, ctx):
     steps["bNonAdminCreate"] = expect("bNonAdminCreate", cb.request("/api/users/create", {"handle": "g6-w1-denied", "name": "Denied", "admin": False}), 403)
     inspect_characters_dir(ua, ac)
     ca_chk()
-    seeded_b = {}
+    seeded_b = inspect_characters_dir(ub, bundled)
     with open_dir_nofollow(ub) as ubfd, descriptor("characters", DIR_FLAGS, parent=ubfd) as bcfd:
-        for n in sorted(os.listdir(bcfd)):
-            require(n in bundled and n not in ac, f"unexpected B file: {n}")
-            dig = read_regular_coherent(bcfd, n, CHAR_MAX_BYTES)[1]
-            require(dig == bundled[n], f"seeded differs: {n}")
-            seeded_b[n] = dig
         for n in (sh, rb):
             write_exclusive_file(bcfd, n, PNG, 0o600)
     bc = {**seeded_b, sh: PNG_SHA, rb: PNG_SHA}
