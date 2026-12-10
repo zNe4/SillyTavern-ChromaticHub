@@ -1,10 +1,10 @@
 # ChromaticHub — H01-B3-D2-D G6-W Native Write & Target-Filesystem Acceptance
 
-**Decision:** OWNER-ACCEPTED LOCALLY (`G6-W1-N01` native tmpfs write qualification accepted 2026-12-10; `G6-W2` Arch target-filesystem component qualification completed 2026-12-10; production write activation and publication separately authorized)
+**Decision:** OWNER-ACCEPTED AND PUBLISHED (`G6-W1-N01` native tmpfs write qualification accepted 2026-12-10; `G6-W2` Arch target-filesystem component qualification and closeout accepted and authorized for publication to `origin/main` 2026-12-10; production write activation remains separately gated)
 **Date:** 2026-12-10
-**Mission:** G6-W (`G6-W1-N01` + `G6-W2`)
-**Authority:** Project owner executed `G6-W1-N01` in an explicitly selected `zsh` session against the independently reviewed G6-W1-R1 candidate (`5deb13fe6d251ddd30dd2f3aa584a64cf4815602`, tree `2c09399065c0eda5c452bae94f153486cdb5db59`) and accepted it on 2026-12-10. Verbatim owner acceptance: “Accepted.” Owner subsequently authorized `G6-W2` disposable target-filesystem component qualification on the Arch host `ext4` filesystem.
-**Scope:** Disposable native SillyTavern HTTP sidecar write qualification on private tmpfs (using a test-only one-line derived staged entrypoint) plus real Arch `ext4` target-filesystem component tests for `SidecarFileStore` and `SidecarController`. Shipping `index.mjs` remains strictly `writeEnabled = false`; no production write activation or publication is authorized by this record.
+**Mission:** G6-W (`G6-W1-N01` + `G6-W2` final closeout)
+**Authority:** Project owner executed `G6-W1-N01` in an explicitly selected `zsh` session against the independently reviewed G6-W1-R1 candidate (`5deb13fe6d251ddd30dd2f3aa584a64cf4815602`, tree `2c09399065c0eda5c452bae94f153486cdb5db59`) and accepted it on 2026-12-10 (verbatim: “Accepted.”). Owner authorized `G6-W2` target-filesystem component qualification, reviewed the closeout archive, gave final G6-W acceptance, and authorized ordinary fast-forward publication from `a01` to `origin/main`.
+**Scope:** Disposable native SillyTavern HTTP sidecar write qualification on private tmpfs (using a test-only one-line derived staged entrypoint) plus real Arch `ext4` target-filesystem component tests for `SidecarFileStore` and `SidecarController`, and the offline manual recovery runbook. Shipping `index.mjs` remains strictly `writeEnabled = false`; no production write activation is authorized by this record.
 
 ## 1. Reviewed Candidate, Runtime and Pinned Inputs
 
@@ -90,4 +90,4 @@ This acceptance covers **only** the reviewed G6-W1 tmpfs native qualification (`
 - **Android/Termux** filesystem or runtime qualification.
 - **Browser or card-editor autosave integration**, concurrent-tab card writes, or native card PNG mutation.
 - **Production write activation** (`index.mjs` remains hardcoded `writeEnabled = false`, SHA-256 `605c596fa191a382d8ae4e59608319183bd115df3c2536942830d054d6e7c908`; enabling writes requires a separate owner decision).
-- **Publication** to `main` or remote (requires separate owner authorization; local `archive/g6-o-b1-r3` and prior receipts remain preserved).
+- **Local archive preservation:** `archive/g6-o-b1-r3` (`6357ef9e49c4db0012082c443ccc7b2bf19594cd`), stale local `main` (`6af0aadb5860d0fb9d1f1b5e6ba5583dd3f3dc86`), and all historical evidence remain preserved locally and unpublished.
