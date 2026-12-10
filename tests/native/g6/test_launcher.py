@@ -1,6 +1,7 @@
 """Synthetic verification only. No Bubblewrap or SillyTavern processes."""
 
 from contextlib import ExitStack, redirect_stdout
+import copy
 import errno
 import hashlib
 import io
@@ -318,3 +319,225 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(parsed[-1]["diagnostics"]["excerptOmitted"])
         self.assertFalse(parsed[-1]["diagnostics"]["logLimitExceeded"])
         self.assertTrue(parsed[-1]["lifecycle"]["cleanupOk"])
+
+    def test_w1_mode_pins_match_single_line_derivative_and_reject_cross_mode(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        shipping = (repo_root / "index.mjs").read_bytes()
+        needle = b"const writeEnabled = false;"
+        self.assertEqual(shipping.count(needle), 1)
+        derived = shipping.replace(needle, b"const writeEnabled = true;", 1)
+        src_files = sorted((repo_root / "src").glob("*.mjs"))
+        ship_prod = [["index.mjs", launcher.sha(shipping)]] + [
+            [f"src/{p.name}", launcher.sha(p.read_bytes())] for p in src_files
+        ]
+        der_prod = [["index.mjs", launcher.sha(derived)]] + [
+            [f"src/{p.name}", launcher.sha(p.read_bytes())] for p in src_files
+        ]
+        self.assertEqual(launcher.sha(shipping), launcher.PLUGIN_SHA)
+        self.assertEqual(launcher.sha(launcher.encode(ship_prod)), launcher.PLUGIN_FILES_SHA)
+        self.assertEqual(launcher.sha(derived), launcher.W1_PLUGIN_SHA)
+        self.assertEqual(launcher.sha(launcher.encode(der_prod)), launcher.W1_PLUGIN_FILES_SHA)
+
+        common = {
+            "server.js": ["file", 0o644, launcher.SERVER_SHA],
+            "package-lock.json": ["file", 0o644, launcher.LOCK_SHA],
+            ".npmrc": ["file", 0o644, launcher.NPMRC_SHA],
+            "plugins/chromatic-hub": ["dir", 0o755],
+            "plugins/chromatic-hub/src": ["dir", 0o755],
+            "data": ["dir", 0o755],
+            "data/.gitkeep": ["file", 0o644, ""],
+            "node_modules": ["dir", 0o755],
+            **{f"plugins/chromatic-hub/src/{p.name}": ["file", 0o644, launcher.sha(p.read_bytes())]
+               for p in src_files},
+        }
+        ro_entries = {**common, "plugins/chromatic-hub/index.mjs": ["file", 0o644, launcher.PLUGIN_SHA]}
+        w1_entries = {**common, "plugins/chromatic-hub/index.mjs": ["file", 0o644, launcher.W1_PLUGIN_SHA]}
+
+        launcher.verify_stage_shape(ro_entries, "read-only")
+        launcher.verify_stage_shape(w1_entries, "w1")
+        with self.assertRaisesRegex(launcher.Refusal, "index.mjs differs"):
+            launcher.verify_stage_shape(w1_entries, "read-only")
+        with self.assertRaisesRegex(launcher.Refusal, "index.mjs differs"):
+            launcher.verify_stage_shape(ro_entries, "w1")
+        with self.assertRaisesRegex(launcher.Refusal, "unknown qualification mode"):
+            launcher.verify_stage_shape(ro_entries, "invalid")
+
+    def test_w1_cli_modes_mutually_exclusive_and_probe_carries_mode(self):
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(launcher.main([]), 0)
+        self.assertIn("--run-w1", out.getvalue())
+        self.assertIn("--manifest-w1", out.getvalue())
+
+        with self.assertRaises(SystemExit), patch.object(launcher.sys, "stderr", io.StringIO()):
+            launcher.main(["--run-read-only", "--run-w1", "--stage", "/x/st"])
+        with self.assertRaises(SystemExit), patch.object(launcher.sys, "stderr", io.StringIO()):
+            launcher.main(["--manifest", "--manifest-w1", "--stage", "/x/st"])
+
+        before = b"w1-manifest"
+        script = b"supervisor"
+        canary = b"synthetic canary"
+        args = SimpleNamespace(stage="/synthetic/st", manifest_sha256=launcher.sha(before),
+                               supervisor_sha256=launcher.sha(script),
+                               canary_sha256=launcher.sha(canary), node_sha256="node")
+        with TemporaryDirectory() as temp, launcher.open_directory(temp) as fd:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(launcher, "read_regular",
+                                                 side_effect=(before, canary, script, canary)))
+                for name, value in (("require_open_path", None), ("host_mountpoints", []),
+                                    ("check_usr", [1, 2]), ("verify_runtime", {}),
+                                    ("interpret_events", ([], None))):
+                    stack.enter_context(patch.object(launcher, name, return_value=value))
+                sm = stack.enter_context(patch.object(launcher, "stage_manifest", return_value=before))
+                stack.enter_context(patch.object(launcher, "collect", return_value=(
+                    {"stdout": b"", "stderr": b""}, None, True)))
+                fake = SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO(), returncode=0)
+                out = stack.enter_context(redirect_stdout(io.StringIO()))
+
+                def spawn(argv, **_kwargs):
+                    probe = json.loads(argv[-1])
+                    self.assertEqual(probe["mode"], "w1")
+                    return fake
+
+                with patch.object(launcher.subprocess, "Popen", side_effect=spawn):
+                    self.assertEqual(launcher.run_sandbox(args, "/synthetic", fd, before, fd, mode="w1"), 0)
+                sm.assert_called_once_with(fd, "/synthetic/st", "w1")
+                parsed = json.loads(out.getvalue())
+                self.assertEqual(parsed["mode"], "w1")
+                self.assertEqual(parsed["status"], "PASS")
+
+    def _valid_w1_fixture(self):
+        probe = {
+            "mode": "w1",
+            "namespaces": {name: f"{name}:[1]" for name in launcher.NAMESPACES},
+            "stage": [1, 4], "usr": [1, 5], "supervisorSha256": "script", "nodeSha256": "node",
+        }
+        mounts = {path: {"fs": "tmpfs", "options": ["ro"], "propagation": []}
+                  for path in ("/", "/usr", "/st", "/work", "/tmp", "/proc", "/dev", "/dev/pts", "/supervisor.py")}
+        ids1 = {
+            "aCardId": "11111111-1111-4111-8111-111111111111",
+            "aCharId": "22222222-2222-4222-8222-222222222222",
+            "aCloneId": "33333333-3333-4333-8333-333333333333",
+            "bCardId": "44444444-4444-4444-8444-444444444444",
+            "bCharId": "55555555-5555-4555-8555-555555555555",
+        }
+        ids2 = {**ids1, "aChar2Id": "66666666-6666-4666-8666-666666666666"}
+        seeded_b = {"default_Seraphina.png": "a" * 64}
+        oracle1 = {
+            "aStateSha256": "1" * 64,
+            "aCloneStateSha256": "2" * 64,
+            "bStateSha256": "3" * 64,
+            "aCharacters": {launcher.W1_AVATAR_CLONE: launcher.PNG_SHA, launcher.W1_AVATAR_REBIND: launcher.PNG_SHA},
+            "bCharacters": {**seeded_b, launcher.W1_AVATAR_SHARED: launcher.PNG_SHA,
+                            launcher.W1_AVATAR_REBIND: launcher.PNG_SHA},
+            "residueCleared": True,
+        }
+        oracle2 = {**oracle1, "aStateSha256": "4" * 64}
+        events = [
+            {"event": "boundary", "mode": "w1",
+             "namespaces": {name: f"{name}:[2]" for name in launcher.NAMESPACES},
+             "stage": probe["stage"], "usr": probe["usr"], "supervisorSha256": "script",
+             "lockSha256": launcher.LOCK_SHA, "entrySha256": launcher.W1_PLUGIN_SHA,
+             "canaryInaccessible": True, "loopback": True, "sourceCreateErrno": errno.EROFS, "mounts": mounts},
+            {"event": "node", "version": "v24.22.3", "sha256": "node"},
+            {"event": "w1_lifetime", "lifetime": 1, "entrySha256": launcher.W1_PLUGIN_SHA,
+             "ids": ids1, "steps": copy.deepcopy(launcher.W1_LIFE1_STEPS), "seededBCharacters": seeded_b,
+             "oracle": oracle1, "shutdown": "SIGTERM, exit 0, port released"},
+            {"event": "w1_stopped", "entrySha256": launcher.W1_PLUGIN_SHA, "ids": ids1, "oracle": oracle1},
+            {"event": "w1_lifetime", "lifetime": 2, "entrySha256": launcher.W1_PLUGIN_SHA,
+             "ids": ids2, "steps": copy.deepcopy(launcher.W1_LIFE2_STEPS),
+             "oracle": oracle2, "shutdown": "SIGTERM, exit 0, port released"},
+            {"event": "complete", "mode": "w1", "entrySha256": launcher.W1_PLUGIN_SHA},
+        ]
+        return probe, events
+
+    def test_w1_event_interpretation_enforces_mode_pins_uuids_and_oracle_continuity(self):
+        def enc(items):
+            return b"\n".join(map(launcher.encode, items)) + b"\n"
+
+        probe, events = self._valid_w1_fixture()
+        stream = enc(events)
+        self.assertLess(len(stream), launcher.STREAM_LIMIT // 4)
+        self.assertIsNone(launcher.interpret_events(stream, probe)[1])
+
+        # Cross-mode rejection: W1 events fail under read-only probe.
+        ro_probe = {k: v for k, v in probe.items() if k != "mode"}
+        self.assertIsNotNone(launcher.interpret_events(stream, ro_probe)[1])
+
+        # Mutations that must be rejected under W1 mode.
+        def mutated(mutate_fn):
+            p, ev = self._valid_w1_fixture()
+            mutate_fn(ev)
+            return p, enc(ev)
+
+        bad_cases = (
+            ("shipping pin in boundary", lambda e: e[0].update({"entrySha256": launcher.PLUGIN_SHA})),
+            ("missing mode in boundary", lambda e: e[0].pop("mode")),
+            ("missing stopped event", lambda e: e.pop(3)),
+            ("duplicate card UUID", lambda e: e[2]["ids"].update({"bCardId": e[2]["ids"]["aCardId"]})),
+            ("non-v4 UUID", lambda e: e[2]["ids"].update({"aCardId": "11111111-1111-1111-8111-111111111111"})),
+            ("UUID drift across restart", lambda e: e[4]["ids"].update({"aCardId": "99999999-9999-4999-8999-999999999999"})),
+            ("missing G6W-R1 step", lambda e: e[2]["steps"].pop("bOrphanExclusion")),
+            ("wrong residue code", lambda e: e[2]["steps"]["aResidueResolveOther"].update({"status": 200})),
+            ("stopped oracle drift", lambda e: e[3]["oracle"].update({"bStateSha256": "f" * 64})),
+            ("post-restart digest unchanged", lambda e: e[4]["oracle"].update({"aStateSha256": e[2]["oracle"]["aStateSha256"]})),
+            ("clone digest changed on restart", lambda e: e[4]["oracle"].update({"aCloneStateSha256": "e" * 64})),
+            ("residue not cleared", lambda e: e[2]["oracle"].update({"residueCleared": False})),
+            ("seeded avatar collides with synthetic", lambda e: e[2]["seededBCharacters"].update({launcher.W1_AVATAR_SHARED: "a" * 64})),
+            ("bad shutdown", lambda e: e[4].update({"shutdown": "SIGKILL"})),
+            ("wrong complete pin", lambda e: e[5].update({"entrySha256": launcher.PLUGIN_SHA})),
+        )
+        for label, fn in bad_cases:
+            with self.subTest(case=label):
+                p, raw = mutated(fn)
+                self.assertIsNotNone(launcher.interpret_events(raw, p)[1])
+
+        # Worst-case W1 structured failure stream (lifetime 1 + stopped + failure with
+        # maximal startupDiagnostics + lifecycle + storeInventory + uncertainMutation)
+        # must stay strictly within launcher.STREAM_LIMIT.
+        import supervisor
+
+        r_fd, w_fd = os.pipe()
+        pipe = os.fdopen(r_fd, "rb")
+        worst_log = supervisor.ServerLog(pipe)
+        try:
+            os.write(w_fd, b"Node version: v24.22.3\nError: EROFS: read-only file system, open '/st/x'\n")
+            os.write(w_fd, ('"' + "\u2603\\").encode("utf-8") * 2000)
+        finally:
+            os.close(w_fd)
+            worst_log.reader.join(timeout=5)
+            pipe.close()
+        worst_details = {
+            "step": "aPostRestartMutate",
+            "uncertainMutation": True,
+            "diagnostics": worst_log.diagnostics(),
+            "lifecycle": {
+                "alreadyExited": False, "sigtermSent": True, "forcedKill": True, "exitCode": -9,
+                "gracefulShutdown": False, "logReaderClosed": True, "pipeClosed": True,
+                "portReleased": False, "processScopeClean": False, "cleanupOk": False,
+                "cleanupFailures": ["SillyTavern failed to exit after SIGTERM"],
+            },
+            "storeInventory": {
+                supervisor.USER_A: {
+                    "entries": ["cards"],
+                    "cards": {
+                        events[2]["ids"]["aCardId"]: {"state.json": {"size": 512, "mode": 0o600},
+                                                      supervisor.W1_RESIDUE_NAME: {"size": 31, "mode": 0o600}},
+                        events[2]["ids"]["aCloneId"]: {"state.json": {"size": 512, "mode": 0o600}},
+                    },
+                },
+                supervisor.USER_B: {
+                    "entries": ["cards"],
+                    "cards": {events[2]["ids"]["bCardId"]: {"state.json": {"size": 512, "mode": 0o600}}},
+                },
+            },
+        }
+        worst_stream = enc(events[:4] + [
+            {"event": "failure", "phase": "w1-lifetime-2",
+             "reason": "uncertain mutator outcome at aPostRestartMutate (timeout/transport error); no retry",
+             **worst_details},
+        ])
+        self.assertLess(len(worst_stream), launcher.STREAM_LIMIT)
+        parsed_events, parsed_failure = launcher.interpret_events(worst_stream, probe)
+        self.assertEqual(len(parsed_events), 5)
+        self.assertEqual(parsed_events[-1]["event"], "failure")
+        self.assertIsNotNone(parsed_failure)

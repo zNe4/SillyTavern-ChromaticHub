@@ -753,3 +753,428 @@ class SupervisorTests(unittest.TestCase):
                 diag = log.diagnostics()
                 self.assertEqual(diag["matchedMarker"], phrase.lower().decode("ascii").rstrip(".:"))
                 self.assertEqual(diag["matchedOffset"], 7)
+
+    def test_w1_mode_pin_validation_and_unknown_mode_rejection(self):
+        self.assertEqual(supervisor.entry_sha_for("read-only"), supervisor.ENTRY_SHA)
+        self.assertEqual(supervisor.entry_sha_for("w1"), supervisor.W1_ENTRY_SHA)
+        with self.assertRaisesRegex(supervisor.CheckFailed, "unknown qualification mode"):
+            supervisor.entry_sha_for("w2")
+
+        with (patch.object(supervisor, "emit") as emit,
+              patch.object(supervisor, "check_boundary") as cb,
+              patch.object(supervisor, "verify_node") as vn):
+            self.assertEqual(supervisor.main({"mode": "invalid", "nodeSha256": "n"}), 1)
+        emit.assert_called_once_with("failure", phase="boundary", reason="unknown qualification mode")
+        cb.assert_not_called()
+        vn.assert_not_called()
+
+    def test_fd_coherent_oracle_validates_modes_links_canonical_json_and_drift(self):
+        cid = "11111111-1111-4111-8111-111111111111"
+        chid = "22222222-2222-4222-8222-222222222222"
+        st = supervisor.make_state(cid, supervisor.W1_AVATAR_SHARED, 2, 1, [
+            supervisor.make_char(chid, "Alpha-A", "Desc", ["A1"]),
+        ])
+        raw = supervisor.canonical_state_bytes(st)
+
+        with TemporaryDirectory() as temp:
+            uroot = Path(temp) / "user-a"
+            uroot.mkdir(mode=0o700)
+            self.assertEqual(supervisor.inspect_sidecar_store(uroot, {}), {})
+
+            hub = uroot / "chromaticHub"
+            cards = hub / "cards"
+            cdir = cards / cid
+            for d in (hub, cards, cdir):
+                d.mkdir()
+                d.chmod(0o700)
+            spath = cdir / "state.json"
+            spath.write_bytes(raw)
+            spath.chmod(0o600)
+
+            obs = supervisor.inspect_sidecar_store(uroot, {cid: st})
+            self.assertEqual(obs[cid]["size"], len(raw))
+
+            # Absent expectation rejects present chromaticHub.
+            with self.assertRaisesRegex(supervisor.CheckFailed, "unexpected sidecar dir"):
+                supervisor.inspect_sidecar_store(uroot, {})
+
+            # Non-canonical formatting (trailing newline) is rejected.
+            spath.write_bytes(raw + b"\n")
+            spath.chmod(0o600)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "state mismatch"):
+                supervisor.inspect_sidecar_store(uroot, {cid: st})
+            spath.write_bytes(raw)
+            spath.chmod(0o600)
+
+            # Wrong file mode (0644 instead of 0600) and wrong dir mode (0755 instead of 0700) rejected.
+            spath.chmod(0o644)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "bad file"):
+                supervisor.inspect_sidecar_store(uroot, {cid: st})
+            spath.chmod(0o600)
+            cdir.chmod(0o755)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "bad card dir"):
+                supervisor.inspect_sidecar_store(uroot, {cid: st})
+            cdir.chmod(0o700)
+
+            # Hardlink (nlink > 1) rejected.
+            hard = uroot / "hardlink.json"
+            os.link(spath, hard)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "bad file"):
+                supervisor.inspect_sidecar_store(uroot, {cid: st})
+            hard.unlink()
+
+            # Symlink rejected via O_NOFOLLOW.
+            spath.unlink()
+            (uroot / "target.json").write_bytes(raw)
+            (uroot / "target.json").chmod(0o600)
+            spath.symlink_to(uroot / "target.json")
+            with self.assertRaises(OSError):
+                supervisor.inspect_sidecar_store(uroot, {cid: st})
+            spath.unlink()
+            spath.write_bytes(raw)
+            spath.chmod(0o600)
+            obs = supervisor.inspect_sidecar_store(uroot, {cid: st})
+
+            # Unexpected residue fails when not explicitly allowed, succeeds when expected, fails if altered.
+            res_path = cdir / supervisor.W1_RESIDUE_NAME
+            res_path.write_bytes(supervisor.W1_RESIDUE_BYTES)
+            res_path.chmod(0o600)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "bad card dir"):
+                supervisor.inspect_sidecar_store(uroot, {cid: st})
+            rspec = (cid, supervisor.W1_RESIDUE_NAME, supervisor.W1_RESIDUE_BYTES)
+            self.assertEqual(supervisor.inspect_sidecar_store(uroot, {cid: st}, residue=rspec), obs)
+            res_path.write_bytes(b"tampered")
+            res_path.chmod(0o600)
+            with self.assertRaisesRegex(supervisor.CheckFailed, "residue changed"):
+                supervisor.inspect_sidecar_store(uroot, {cid: st}, residue=rspec)
+            res_path.unlink()
+
+            # Mid-read fstat metadata drift on the same fd is rejected (G6W-R3 / R3-Q2).
+            real_fstat = os.fstat
+            calls = {"n": 0}
+
+            def drifting_fstat(fd):
+                info = real_fstat(fd)
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    return os.stat_result((
+                        info.st_mode, info.st_ino + 1, info.st_dev, info.st_nlink,
+                        info.st_uid, info.st_gid, info.st_size, info.st_atime, info.st_mtime, info.st_ctime,
+                    ))
+                return info
+
+            with supervisor.open_dir_nofollow(cdir) as dfd, patch.object(supervisor.os, "fstat", side_effect=drifting_fstat):
+                with self.assertRaisesRegex(supervisor.CheckFailed, "file changed"):
+                    supervisor.read_regular_coherent(dfd, "state.json", supervisor.STATE_MAX_BYTES, expected_mode=0o600)
+
+    def test_load_bundled_characters_handles_types_and_rejects_traversal(self):
+        with TemporaryDirectory() as temp:
+            cdir = Path(temp) / "content"
+            (cdir / "characters").mkdir(parents=True)
+            sera = b"synthetic-seraphina-png"
+            other = b"synthetic-other-png"
+            (cdir / "default_Seraphina.png").write_bytes(sera)
+            (cdir / "characters" / "default_Other.png").write_bytes(other)
+            (cdir / "index.json").write_text(json.dumps([
+                {"type": "character", "filename": "default_Seraphina.png"},
+                {"type": "characters", "id": "default_Other.png"},
+                {"type": "character", "filename": "../escape.png"},
+                {"type": "settings", "filename": "settings.json"},
+            ]), encoding="utf-8")
+            bundled = supervisor.load_bundled_characters(cdir)
+            self.assertEqual(bundled, {
+                "default_Seraphina.png": launcher.sha(sera),
+                "default_Other.png": launcher.sha(other),
+            })
+
+    def _build_fake_st_http(self, root, bundled_seraphina_bytes, *, ignore_residue=False, delete_residue=False):
+        """Pure-Python synthetic ST + ChromaticHub HTTP simulator writing real tmpfs sidecar files."""
+        import itertools
+        import uuid
+
+        users = {supervisor.USER_A: {"handle": supervisor.USER_A, "admin": True}}
+        uuid_seq = itertools.count(1)
+
+        def next_uuid():
+            return str(uuid.UUID(int=(0x10000000000040008000000000000000 + next(uuid_seq))))
+
+        def scan_user(handle):
+            uroot = root / handle
+            croot = uroot / "characters"
+            hub = uroot / "chromaticHub"
+            cards_dir = hub / "cards"
+            if not hub.exists():
+                return True, {}
+            if not cards_dir.is_dir():
+                return False, None
+            claims = {}
+            for d in sorted(cards_dir.iterdir()):
+                if not d.is_dir():
+                    return False, None
+                entries = sorted(x.name for x in d.iterdir())
+                if entries != ["state.json"]:
+                    if delete_residue:
+                        for x in d.iterdir():
+                            if x.name != "state.json":
+                                x.unlink()
+                    if not ignore_residue:
+                        return False, None
+                st = json.loads((d / "state.json").read_text(encoding="utf-8"))
+                claims[st["cardId"]] = st
+            return True, claims
+
+        def write_state(handle, st):
+            uroot = root / handle
+            for d in (uroot / "chromaticHub", uroot / "chromaticHub" / "cards",
+                      uroot / "chromaticHub" / "cards" / st["cardId"]):
+                if not d.exists():
+                    d.mkdir(mode=0o700)
+                d.chmod(0o700)
+            p = uroot / "chromaticHub" / "cards" / st["cardId"] / "state.json"
+            p.write_bytes(supervisor.canonical_state_bytes(st))
+            p.chmod(0o600)
+
+        def err_resp(status, code, recoverable=False):
+            return response(status, {"ok": False, "code": code, "message": code, "recoverable": recoverable}, cache=True)
+
+        class FakeClient:
+            def __init__(self):
+                self.user = None
+                self.token = None
+
+            def obtain_token(self):
+                self.token = "tok-" + "a" * 20
+
+            def request(self, path, body=None, *, csrf="valid"):
+                if path == "/csrf-token":
+                    return response(200, {"token": "tok-" + "a" * 20})
+                if csrf != "valid" or not self.token:
+                    return response(403)
+                if path == "/api/users/login":
+                    h = body["handle"]
+                    if h not in users:
+                        return response(403)
+                    self.user = h
+                    return response(200, {"handle": h})
+                if path == "/api/users/create":
+                    if not self.user or not users[self.user]["admin"]:
+                        return response(403)
+                    h = body["handle"]
+                    users[h] = {"handle": h, "admin": bool(body.get("admin"))}
+                    bchars = root / h / "characters"
+                    bchars.mkdir(parents=True)
+                    if bundled_seraphina_bytes is not None:
+                        (bchars / "default_Seraphina.png").write_bytes(bundled_seraphina_bytes)
+                    return response(200, {"handle": h})
+                if not self.user:
+                    return response(403)
+
+                ok_scan, claims = scan_user(self.user)
+                if not ok_scan:
+                    return err_resp(503, "STORAGE_UNAVAILABLE")
+                croot = root / self.user / "characters"
+                route = path.removeprefix(supervisor.API)
+
+                if route == "resolve":
+                    av = body["avatar"]
+                    if not (croot / av).is_file():
+                        return err_resp(404, "CARD_NOT_FOUND")
+                    for st in claims.values():
+                        if st["avatar"] == av:
+                            return response(200, supervisor.ok_bound(st), cache=True)
+                    rec = any(not (croot / st["avatar"]).is_file() for st in claims.values())
+                    return response(200, {"ok": True, "value": {
+                        "status": "UNBOUND", "avatar": av, "recoveryAvailable": rec}}, cache=True)
+
+                if route == "recovery-candidates":
+                    av = body["avatar"]
+                    if any(st["avatar"] == av for st in claims.values()):
+                        return err_resp(409, "ALREADY_BOUND")
+                    cands = [{"avatar": st["avatar"], "cardId": st["cardId"], "storageRevision": st["storageRevision"]}
+                             for st in claims.values() if not (croot / st["avatar"]).is_file()]
+                    return response(200, {"ok": True, "value": {"candidates": cands}}, cache=True)
+
+                if route == "create":
+                    av = body["avatar"]
+                    if any(st["avatar"] == av for st in claims.values()):
+                        return err_resp(409, "ALREADY_BOUND")
+                    st = supervisor.make_state(next_uuid(), av, 1, 0, [])
+                    write_state(self.user, st)
+                    return response(200, supervisor.ok_bound(st, True), cache=True)
+
+                if route == "mutate":
+                    cid = body["cardId"]
+                    if cid not in claims or claims[cid]["avatar"] != body["avatar"]:
+                        return err_resp(409, "STALE_CARD_LOCATOR")
+                    st = claims[cid]
+                    if (body["expectedStorageRevision"] != st["storageRevision"]
+                            or body["expectedRegistryRevision"] != st["registry"]["revision"]):
+                        return err_resp(409, "REVISION_CONFLICT", recoverable=True)
+                    cmd = body["command"]
+                    chars = [dict(c, aliases=list(c["aliases"])) for c in st["registry"]["characters"]]
+                    if cmd["type"] == "add":
+                        ci = cmd["character"]
+                        chars.append(supervisor.make_char(
+                            next_uuid(), ci["name"], ci.get("descriptor", ""), ci.get("aliases", [])))
+                        nxt = supervisor.make_state(cid, st["avatar"], st["storageRevision"] + 1,
+                                                    st["registry"]["revision"] + 1, chars)
+                        write_state(self.user, nxt)
+                        return response(200, supervisor.ok_bound(nxt, True), cache=True)
+                    if cmd["type"] == "update":
+                        ci = cmd["character"]
+                        idx = next(i for i, c in enumerate(chars) if c["id"] == ci["id"])
+                        cur = chars[idx]
+                        upd = supervisor.make_char(cur["id"], ci["name"], ci["descriptor"], ci["aliases"])
+                        if upd == cur:
+                            return response(200, supervisor.ok_bound(st, False), cache=True)
+                        chars[idx] = upd
+                        nxt = supervisor.make_state(cid, st["avatar"], st["storageRevision"] + 1,
+                                                    st["registry"]["revision"] + 1, chars)
+                        write_state(self.user, nxt)
+                        return response(200, supervisor.ok_bound(nxt, True), cache=True)
+
+                if route == "clone":
+                    src = claims[body["sourceCardId"]]
+                    nxt = supervisor.make_state(
+                        next_uuid(), body["targetAvatar"], 1, src["registry"]["revision"],
+                        [dict(c, aliases=list(c["aliases"])) for c in src["registry"]["characters"]])
+                    write_state(self.user, nxt)
+                    return response(200, supervisor.ok_bound(nxt, True), cache=True)
+
+                if route == "rebind":
+                    st = claims[body["cardId"]]
+                    if (croot / body["fromAvatar"]).is_file() and (croot / body["toAvatar"]).is_file():
+                        return err_resp(409, "DUPLICATE_NOT_RENAME")
+                    nxt = supervisor.make_state(
+                        st["cardId"], body["toAvatar"], st["storageRevision"] + 1,
+                        st["registry"]["revision"], st["registry"]["characters"])
+                    write_state(self.user, nxt)
+                    return response(200, supervisor.ok_bound(nxt, True), cache=True)
+
+                raise AssertionError(f"unexpected route: {path}")
+
+        return FakeClient
+
+    def test_w1_end_to_end_scenario_and_launcher_event_validation_on_tmpfs(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "data" / "w1"
+            cfg = base / "config" / "w1.yaml"
+            a_chars = root / supervisor.USER_A / "characters"
+            a_chars.mkdir(parents=True)
+            for n in (supervisor.W1_AVATAR_SHARED, supervisor.W1_AVATAR_CLONE, supervisor.W1_AVATAR_REBIND):
+                (a_chars / n).write_bytes(supervisor.PNG)
+            content_dir = base / "st-content"
+            content_dir.mkdir()
+            sera = b"synthetic-bundled-seraphina-bytes"
+            (content_dir / "default_Seraphina.png").write_bytes(sera)
+            (content_dir / "index.json").write_text(
+                json.dumps([{"type": "character", "filename": "default_Seraphina.png"}]), encoding="utf-8"
+            )
+            fake_plugin = base / "index.mjs"
+            fake_plugin.write_bytes(b"w1-entry")
+            fake_client_cls = self._build_fake_st_http(root, sera)
+
+            probe = {
+                "mode": "w1",
+                "namespaces": {n: f"{n}:[1]" for n in launcher.NAMESPACES},
+                "stage": [1, 4], "usr": [1, 5], "supervisorSha256": "script", "nodeSha256": "node",
+            }
+            mounts = {p: {"fs": "tmpfs", "options": ["ro"], "propagation": []}
+                      for p in ("/", "/usr", "/st", "/work", "/tmp", "/proc", "/dev", "/dev/pts", "/supervisor.py")}
+
+            def fake_boundary(_probe):
+                supervisor.emit(
+                    "boundary", mode="w1", namespaces={n: f"{n}:[2]" for n in launcher.NAMESPACES},
+                    stage=probe["stage"], usr=probe["usr"], lockSha256=launcher.LOCK_SHA,
+                    entrySha256=launcher.W1_PLUGIN_SHA, supervisorSha256="script",
+                    canaryInaccessible=True, sourceCreateErrno=30, loopback=True, mounts=mounts,
+                )
+
+            def fake_node(expected):
+                supervisor.emit("node", version="v24.22.3", sha256=expected)
+
+            def fake_server(_root, _cfg, enabled, failure_details=None):
+                self.assertTrue(enabled)
+                from contextlib import nullcontext
+                return nullcontext()
+
+            with (patch.object(supervisor, "check_boundary", side_effect=fake_boundary),
+                  patch.object(supervisor, "verify_node", side_effect=fake_node),
+                  patch.object(supervisor, "prepare_w1_root", return_value=(root, cfg)),
+                  patch.object(supervisor, "ST_CONTENT_DIR", content_dir),
+                  patch.object(supervisor, "PLUGIN", fake_plugin),
+                  patch.object(supervisor, "digest", return_value=supervisor.W1_ENTRY_SHA),
+                  patch.object(supervisor, "server", side_effect=fake_server),
+                  patch.object(supervisor, "Client", fake_client_cls),
+                  redirect_stdout(io.StringIO()) as out):
+                code = supervisor.main(probe)
+
+            self.assertEqual(code, 0, out.getvalue())
+            raw_stream = out.getvalue().encode("ascii")
+            self.assertLess(len(raw_stream), launcher.STREAM_LIMIT // 4)
+            events, failure = launcher.interpret_events(raw_stream, probe)
+            self.assertIsNone(failure)
+            self.assertEqual([e["event"] for e in events],
+                             ["boundary", "node", "w1_lifetime", "w1_stopped", "w1_lifetime", "complete"])
+            self.assertEqual(events[2]["seededBCharacters"], {"default_Seraphina.png": launcher.sha(sera)})
+            # Verify bundled Seraphina was preserved untouched in user B's characters dir.
+            self.assertEqual((root / supervisor.USER_B / "characters" / "default_Seraphina.png").read_bytes(), sera)
+
+    def test_w1_residue_failure_paths_fail_closed(self):
+        for mode, flag in (("ignored residue", {"ignore_residue": True}),
+                           ("auto-deleted residue", {"delete_residue": True})):
+            with self.subTest(mode=mode), TemporaryDirectory() as temp:
+                base = Path(temp)
+                root = base / "data" / "w1"
+                a_chars = root / supervisor.USER_A / "characters"
+                a_chars.mkdir(parents=True)
+                for n in (supervisor.W1_AVATAR_SHARED, supervisor.W1_AVATAR_CLONE, supervisor.W1_AVATAR_REBIND):
+                    (a_chars / n).write_bytes(supervisor.PNG)
+                fake_client_cls = self._build_fake_st_http(root, None, **flag)
+                with (patch.object(supervisor, "Client", fake_client_cls),
+                      self.assertRaises(supervisor.CheckFailed)):
+                    supervisor.run_w1_lifetime1(root, {}, {})
+
+    def test_uncertain_mutator_timeout_never_retries_and_records_inventory_and_cleanup(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp) / "w1"
+            cid = "11111111-1111-4111-8111-111111111111"
+            cdir = root / supervisor.USER_A / "chromaticHub" / "cards" / cid
+            cdir.mkdir(parents=True)
+            (cdir / "state.json").write_bytes(b"{}")
+            (cdir / "state.json").chmod(0o600)
+
+            client = Mock()
+            client.request.side_effect = supervisor.CheckFailed("HTTP request timed out")
+            with self.assertRaises(supervisor.CheckFailed) as raised:
+                supervisor.send_mutator(client, "aMutateAdd", supervisor.API + "mutate", {}, root)
+            # Single-shot: never retries on timeout.
+            self.assertEqual(client.request.call_count, 1)
+            self.assertTrue(raised.exception.details["uncertainMutation"])
+            self.assertEqual(raised.exception.details["step"], "aMutateAdd")
+            self.assertIn(cid, raised.exception.details["storeInventory"][supervisor.USER_A]["cards"])
+
+            # Verify run_w1_server_phase + server() preserves uncertainMutation/storeInventory AND observes cleanup.
+            proc, _wfd, close_write, _kill = self._fake_process(initial_output=b"ready\n", term_exit=0)
+            details = {}
+            try:
+                with (patch.object(supervisor, "process_scope") as scope,
+                      patch.object(supervisor, "port_released") as port,
+                      patch.object(supervisor, "check_descriptors"),
+                      patch.object(supervisor, "wait_ready"),
+                      patch.object(supervisor.subprocess, "Popen", return_value=proc)):
+                    with self.assertRaises(supervisor.CheckFailed) as phase_err:
+                        supervisor.run_w1_server_phase(
+                            root, Path("/work/config/w1.yaml"), details,
+                            lambda: supervisor.send_mutator(client, "aPostRestartMutate", supervisor.API + "mutate", {}, root),
+                        )
+            finally:
+                close_write()
+            self.assertEqual(scope.call_count, 2)
+            self.assertEqual(port.call_count, 2)
+            self.assertTrue(phase_err.exception.details["uncertainMutation"])
+            self.assertEqual(phase_err.exception.details["step"], "aPostRestartMutate")
+            self.assertIn("storeInventory", phase_err.exception.details)
+            self.assertTrue(phase_err.exception.details["lifecycle"]["gracefulShutdown"])
+            self.assertTrue(phase_err.exception.details["lifecycle"]["cleanupOk"])

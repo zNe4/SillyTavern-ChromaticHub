@@ -1,4 +1,4 @@
-"""Host entry point for the reviewed G6 read-only Bubblewrap profile."""
+"""Host entry point for the reviewed G6 Bubblewrap qualification profiles."""
 
 import argparse
 from collections import deque
@@ -28,7 +28,15 @@ SERVER_SHA = "cf0bf95e2172de47dccbc194d7aaefa7546774ad86cc4a49dcecdb97c4d3f58a"
 NPMRC_SHA = "64bd533f3082eb3251f284084937c6e1093d3f69a67111be5ed0e627413bfaba"
 PLUGIN_SHA = "605c596fa191a382d8ae4e59608319183bd115df3c2536942830d054d6e7c908"
 PLUGIN_FILES_SHA = "492caa5cfdd18e0df9a41bed7419ee4d2cf215dfa09fe3cd28652a878aa109df"
+W1_PLUGIN_SHA = "7adab10b579c01c3b3bfe91c30b8b61ad7e0a16fb6369e3e274cbbc19ee62c66"
+W1_PLUGIN_FILES_SHA = "535ed99bc90f2d4115b62849198e7f6fdc47d4d9ef079167ff9146d447482fc2"
 PNG_SHA = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460"
+UUID_V4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+W1_AVATAR_SHARED = "G6_W1_Shared.png"
+W1_AVATAR_CLONE = "G6_W1_Clone.png"
+W1_AVATAR_REBIND = "G6_W1_Rebind.png"
+W1_SYNTHETIC_AVATARS = frozenset((W1_AVATAR_SHARED, W1_AVATAR_CLONE, W1_AVATAR_REBIND))
 UID = 1000
 NAMESPACES = ("user", "pid", "ipc", "uts", "net", "mnt")
 ALIASES = {"bin": "usr/bin", "lib": "usr/lib", "lib64": "usr/lib"}
@@ -61,6 +69,56 @@ HTTP_STATUS = [
     {"anonymous": {"status": 403}, "login": {"status": 200},
      "resolve": {"status": 200, "code": "UNBOUND", "noStore": True}},
 ]
+W1_LIFE1_STEPS = {
+    "anonCreate": {"status": 403},
+    "loginA": {"status": 200},
+    "missingCsrfCreate": {"status": 403},
+    "invalidCsrfCreate": {"status": 403},
+    "aInitialResolve": {"status": 200, "code": "UNBOUND", "noStore": True},
+    "createUserB": {"status": 200},
+    "loginB": {"status": 200},
+    "bNonAdminCreate": {"status": 403},
+    "bInitialResolve": {"status": 200, "code": "UNBOUND", "noStore": True},
+    "aCreate": {"status": 200, "changed": True, "storageRevision": 1, "registryRevision": 0, "noStore": True},
+    "aDuplicateCreate": {"status": 409, "code": "ALREADY_BOUND", "recoverable": False, "noStore": True},
+    "aMutateAdd": {"status": 200, "changed": True, "storageRevision": 2, "registryRevision": 1, "noStore": True},
+    "aMutateNoop": {
+        "status": 200, "changed": False, "storageRevision": 2, "registryRevision": 1,
+        "noStore": True, "inodeUnchanged": True,
+    },
+    "aMutateStale": {"status": 409, "code": "REVISION_CONFLICT", "recoverable": True, "noStore": True},
+    "bCreate": {"status": 200, "changed": True, "storageRevision": 1, "registryRevision": 0, "noStore": True},
+    "bMutateAdd": {"status": 200, "changed": True, "storageRevision": 2, "registryRevision": 1, "noStore": True},
+    "bCrossUserMutate": {"status": 409, "code": "STALE_CARD_LOCATOR", "recoverable": False, "noStore": True},
+    "bResolveOwn": {"status": 200, "code": "BOUND", "storageRevision": 2, "registryRevision": 1, "noStore": True},
+    "aClone": {"status": 200, "changed": True, "storageRevision": 1, "registryRevision": 1, "noStore": True},
+    "aCloneMutate": {
+        "status": 200, "changed": True, "storageRevision": 2, "registryRevision": 2,
+        "noStore": True, "sourceUnchanged": True,
+    },
+    "aRebindDuplicate": {"status": 409, "code": "DUPLICATE_NOT_RENAME", "recoverable": False, "noStore": True},
+    "aOrphanCandidates": {"status": 200, "candidateCount": 1, "noStore": True},
+    "aOrphanResolve": {"status": 200, "code": "UNBOUND", "recoveryAvailable": True, "noStore": True},
+    "bOrphanExclusion": {"status": 200, "candidateCount": 0, "noStore": True},
+    "bUnboundResolve": {"status": 200, "code": "UNBOUND", "recoveryAvailable": False, "noStore": True},
+    "aRebindOrphan": {"status": 200, "changed": True, "storageRevision": 3, "registryRevision": 1, "noStore": True},
+    "aResidueResolveOther": {"status": 503, "code": "STORAGE_UNAVAILABLE", "recoverable": False, "noStore": True},
+    "aResidueMutateOther": {"status": 503, "code": "STORAGE_UNAVAILABLE", "recoverable": False, "noStore": True},
+    "bDuringResidueResolve": {"status": 200, "code": "BOUND", "storageRevision": 2, "registryRevision": 1, "noStore": True},
+    "bDuringResidueMutate": {"status": 200, "changed": True, "storageRevision": 3, "registryRevision": 2, "noStore": True},
+    "aAfterResidueResolveMain": {"status": 200, "code": "BOUND", "storageRevision": 3, "registryRevision": 1, "noStore": True},
+    "aAfterResidueResolveClone": {"status": 200, "code": "BOUND", "storageRevision": 2, "registryRevision": 2, "noStore": True},
+}
+W1_LIFE2_STEPS = {
+    "loginA": {"status": 200},
+    "loginB": {"status": 200},
+    "aRestartResolveMain": {"status": 200, "code": "BOUND", "storageRevision": 3, "registryRevision": 1, "noStore": True},
+    "aRestartResolveClone": {"status": 200, "code": "BOUND", "storageRevision": 2, "registryRevision": 2, "noStore": True},
+    "bRestartResolveMain": {"status": 200, "code": "BOUND", "storageRevision": 3, "registryRevision": 2, "noStore": True},
+    "bRestartResolveUnbound": {"status": 200, "code": "UNBOUND", "recoveryAvailable": False, "noStore": True},
+    "aPostRestartMutate": {"status": 200, "changed": True, "storageRevision": 4, "registryRevision": 2, "noStore": True},
+    "aPostRestartStale": {"status": 409, "code": "REVISION_CONFLICT", "recoverable": True, "noStore": True},
+}
 
 
 class Refusal(Exception):
@@ -227,9 +285,18 @@ def scan_stage(root_fd):
     return entries
 
 
-def verify_stage_shape(entries):
+def mode_pins(mode):
+    if mode == "read-only":
+        return PLUGIN_SHA, PLUGIN_FILES_SHA
+    if mode == "w1":
+        return W1_PLUGIN_SHA, W1_PLUGIN_FILES_SHA
+    raise Refusal("unknown qualification mode")
+
+
+def verify_stage_shape(entries, mode="read-only"):
+    entry_sha, product_sha = mode_pins(mode)
     for name, digest in (("server.js", SERVER_SHA), ("package-lock.json", LOCK_SHA), (".npmrc", NPMRC_SHA),
-                         ("plugins/chromatic-hub/index.mjs", PLUGIN_SHA)):
+                         ("plugins/chromatic-hub/index.mjs", entry_sha)):
         item = entries.get(name)
         require(item is not None and item[0] == "file" and item[2] == digest,
                 f"pinned staged {name} differs")
@@ -254,15 +321,15 @@ def verify_stage_shape(entries):
         else:
             require(name.startswith(prefix) and item[0] == "file", "unexpected staged plugin")
             product.append([name[len(prefix):], item[2]])
-    require(sha(encode(product)) == PLUGIN_FILES_SHA, "staged plugin files differ from the accepted product")
+    require(sha(encode(product)) == product_sha, "staged plugin files differ from the accepted product")
 
 
-def stage_manifest(fd, stage):
+def stage_manifest(fd, stage, mode="read-only"):
     require_open_path(fd, stage)
     check_stage_mounts(stage)
     root = os.fstat(fd)
     entries = scan_stage(fd)
-    verify_stage_shape(entries)
+    verify_stage_shape(entries, mode)
     require(fingerprint(os.fstat(fd)) == fingerprint(root), "staged root changed during scan")
     require_open_path(fd, stage)
     check_stage_mounts(stage)
@@ -395,55 +462,142 @@ def collect(proc, sync_read, timeout):
     return buffers, failure, lifetime_closed
 
 
+def _valid_boundary_and_node(boundary, node, probe, entry_sha, expected_mode):
+    inside = boundary.get("namespaces")
+    mounts = boundary.get("mounts")
+    return (
+        boundary.get("mode") == expected_mode
+        and isinstance(inside, dict) and set(inside) == set(NAMESPACES)
+        and all(isinstance(inside[name], str)
+                and re.fullmatch(re.escape(name) + r":\[\d+\]", inside[name])
+                and inside[name] != probe["namespaces"][name] for name in NAMESPACES)
+        and boundary.get("stage") == probe["stage"]
+        and boundary.get("usr") == probe["usr"]
+        and boundary.get("lockSha256") == LOCK_SHA
+        and boundary.get("entrySha256") == entry_sha
+        and boundary.get("supervisorSha256") == probe["supervisorSha256"]
+        and boundary.get("canaryInaccessible") is True and boundary.get("loopback") is True
+        and boundary.get("sourceCreateErrno") == errno.EROFS
+        and isinstance(mounts, dict) and {"/", "/usr", "/st", "/work", "/tmp", "/proc", "/dev",
+                                          "/dev/pts", "/supervisor.py"} <= mounts.keys()
+        and node.get("version") == "v24.22.3" and node.get("sha256") == probe["nodeSha256"]
+    )
+
+
+def _valid_uuid_map(ids, required_keys):
+    return (
+        isinstance(ids, dict)
+        and set(ids) == set(required_keys)
+        and all(isinstance(ids[k], str) and bool(UUID_V4_RE.fullmatch(ids[k])) for k in required_keys)
+        and len(set(ids.values())) == len(required_keys)
+    )
+
+
+def _valid_seeded_b(seeded):
+    return (
+        isinstance(seeded, dict)
+        and all(
+            isinstance(name, str) and bool(name) and "/" not in name and "\\" not in name
+            and name not in (".", "..") and name not in W1_SYNTHETIC_AVATARS
+            and isinstance(digest, str) and bool(SHA256_RE.fullmatch(digest))
+            for name, digest in seeded.items()
+        )
+    )
+
+
+def _valid_w1_oracle(oracle, seeded_b):
+    expected_keys = {"aStateSha256", "aCloneStateSha256", "bStateSha256",
+                     "aCharacters", "bCharacters", "residueCleared"}
+    if not (isinstance(oracle, dict) and set(oracle) == expected_keys):
+        return False
+    if not all(isinstance(oracle[k], str) and bool(SHA256_RE.fullmatch(oracle[k]))
+               for k in ("aStateSha256", "aCloneStateSha256", "bStateSha256")):
+        return False
+    expected_a_chars = {W1_AVATAR_CLONE: PNG_SHA, W1_AVATAR_REBIND: PNG_SHA}
+    expected_b_chars = {**seeded_b, W1_AVATAR_SHARED: PNG_SHA, W1_AVATAR_REBIND: PNG_SHA}
+    return (
+        oracle["aCharacters"] == expected_a_chars
+        and oracle["bCharacters"] == expected_b_chars
+        and oracle["residueCleared"] is True
+    )
+
+
 def interpret_events(stdout, probe):
     events = []
     failure = None
+    allowed_events = {"boundary", "node", "case", "w1_lifetime", "w1_stopped", "complete", "failure"}
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
             require(isinstance(event, dict) and isinstance(event.get("event"), str)
-                    and event["event"] in {"boundary", "node", "case", "complete", "failure"},
+                    and event["event"] in allowed_events,
                     "unknown supervisor event")
             events.append(event)
         except (ValueError, Refusal):
             failure = "invalid supervisor evidence"
             break
 
-    expected = ["boundary", "node", "case", "case", "case", "complete"]
-    if failure is None and stdout.endswith(b"\n") and [event["event"] for event in events] == expected:
-        boundary, node, *cases, complete = events
-        inside = boundary.get("namespaces")
-        mounts = boundary.get("mounts")
-        if (isinstance(inside, dict) and set(inside) == set(NAMESPACES)
-                and all(isinstance(inside[name], str)
-                        and re.fullmatch(re.escape(name) + r":\[\d+\]", inside[name])
-                        and inside[name] != probe["namespaces"][name] for name in NAMESPACES)
-                and boundary.get("stage") == probe["stage"]
-                and boundary.get("usr") == probe["usr"]
-                and boundary.get("lockSha256") == LOCK_SHA
-                and boundary.get("entrySha256") == PLUGIN_SHA
-                and boundary.get("supervisorSha256") == probe["supervisorSha256"]
-                and boundary.get("canaryInaccessible") is True and boundary.get("loopback") is True
-                and boundary.get("sourceCreateErrno") == errno.EROFS
-                and isinstance(mounts, dict) and {"/", "/usr", "/st", "/work", "/tmp", "/proc", "/dev",
-                                                  "/dev/pts", "/supervisor.py"} <= mounts.keys()
-                and node.get("version") == "v24.22.3" and node.get("sha256") == probe["nodeSha256"]
-                and [case.get("name") for case in cases] == CASES
-                and [case.get("http") for case in cases] == HTTP_STATUS
-                and all(case.get("integrity") == {
-                    "pngSha256": PNG_SHA, "sidecarAbsent": True, "entrySha256": PLUGIN_SHA,
-                } for case in cases)
-                and all(case.get("shutdown") == "SIGTERM, exit 0, port released" for case in cases)
-                and complete == {"event": "complete", "entrySha256": PLUGIN_SHA}):
-            return events, None
-    return events, failure or "missing or inconsistent supervisor evidence"
+    mode = probe.get("mode", "read-only")
+    if failure is not None or not stdout.endswith(b"\n"):
+        return events, failure or "missing or inconsistent supervisor evidence"
+
+    if mode == "read-only":
+        expected = ["boundary", "node", "case", "case", "case", "complete"]
+        if [event["event"] for event in events] == expected:
+            boundary, node, *cases, complete = events
+            if (_valid_boundary_and_node(boundary, node, probe, PLUGIN_SHA, None)
+                    and [case.get("name") for case in cases] == CASES
+                    and [case.get("http") for case in cases] == HTTP_STATUS
+                    and all(case.get("integrity") == {
+                        "pngSha256": PNG_SHA, "sidecarAbsent": True, "entrySha256": PLUGIN_SHA,
+                    } for case in cases)
+                    and all(case.get("shutdown") == "SIGTERM, exit 0, port released" for case in cases)
+                    and complete == {"event": "complete", "entrySha256": PLUGIN_SHA}):
+                return events, None
+        return events, "missing or inconsistent supervisor evidence"
+
+    if mode == "w1":
+        expected = ["boundary", "node", "w1_lifetime", "w1_stopped", "w1_lifetime", "complete"]
+        if [event["event"] for event in events] == expected:
+            boundary, node, life1, stopped, life2, complete = events
+            seeded_b = life1.get("seededBCharacters")
+            ids1 = life1.get("ids")
+            ids2 = life2.get("ids")
+            o1 = life1.get("oracle")
+            o2 = life2.get("oracle")
+            if (_valid_boundary_and_node(boundary, node, probe, W1_PLUGIN_SHA, "w1")
+                    and life1.get("lifetime") == 1
+                    and life1.get("entrySha256") == W1_PLUGIN_SHA
+                    and life1.get("shutdown") == "SIGTERM, exit 0, port released"
+                    and _valid_seeded_b(seeded_b)
+                    and _valid_uuid_map(ids1, ("aCardId", "aCharId", "aCloneId", "bCardId", "bCharId"))
+                    and life1.get("steps") == W1_LIFE1_STEPS
+                    and _valid_w1_oracle(o1, seeded_b)
+                    and stopped.get("entrySha256") == W1_PLUGIN_SHA
+                    and stopped.get("ids") == ids1
+                    and stopped.get("oracle") == o1
+                    and life2.get("lifetime") == 2
+                    and life2.get("entrySha256") == W1_PLUGIN_SHA
+                    and life2.get("shutdown") == "SIGTERM, exit 0, port released"
+                    and _valid_uuid_map(ids2, ("aCardId", "aCharId", "aChar2Id", "aCloneId", "bCardId", "bCharId"))
+                    and all(ids2[k] == ids1[k] for k in ids1)
+                    and life2.get("steps") == W1_LIFE2_STEPS
+                    and _valid_w1_oracle(o2, seeded_b)
+                    and o2["aStateSha256"] != o1["aStateSha256"]
+                    and o2["aCloneStateSha256"] == o1["aCloneStateSha256"]
+                    and o2["bStateSha256"] == o1["bStateSha256"]
+                    and complete == {"event": "complete", "mode": "w1", "entrySha256": W1_PLUGIN_SHA}):
+                return events, None
+        return events, "missing or inconsistent supervisor evidence"
+
+    return events, "unknown qualification mode"
 
 
 def interrupt(_signal, _frame):
     raise InterruptedError
 
 
-def run_read_only(args, parent, stage_fd, before, parent_fd):
+def run_sandbox(args, parent, stage_fd, before, parent_fd, mode="read-only"):
     manifest = read_regular(parent_fd, "manifest.json", MANIFEST_LIMIT)
     require(sha(manifest) == args.manifest_sha256 and manifest == before, "stage manifest differs")
     canary = read_regular(parent_fd, "boundary-canary.txt", 4096)
@@ -460,6 +614,8 @@ def run_read_only(args, parent, stage_fd, before, parent_fd):
         "nodeSha256": args.node_sha256,
         "supervisorSha256": args.supervisor_sha256,
     }
+    if mode != "read-only":
+        probe["mode"] = mode
     script_fd = os.memfd_create("g6-supervisor", os.MFD_CLOEXEC)
     with ExitStack() as stack:
         stack.callback(os.close, script_fd)
@@ -490,7 +646,7 @@ def run_read_only(args, parent, stage_fd, before, parent_fd):
 
     audits = {"stageUnchanged": False, "canaryUnchanged": False}
     try:
-        audits["stageUnchanged"] = stage_manifest(stage_fd, args.stage) == before
+        audits["stageUnchanged"] = stage_manifest(stage_fd, args.stage, mode) == before
         audits["canaryUnchanged"] = sha(read_regular(parent_fd, "boundary-canary.txt", 4096)) == args.canary_sha256
     except (OSError, Refusal):
         pass
@@ -509,25 +665,35 @@ def run_read_only(args, parent, stage_fd, before, parent_fd):
         "observations": events,
         **audits,
     }
+    if mode != "read-only":
+        result["mode"] = mode
     print(json.dumps(result, sort_keys=True), flush=True)
     return int(failure is not None)
+
+
+def run_read_only(args, parent, stage_fd, before, parent_fd):
+    return run_sandbox(args, parent, stage_fd, before, parent_fd, mode="read-only")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--manifest", action="store_true", help="inventory a prepared stage only")
+    mode.add_argument("--manifest", action="store_true", help="inventory a prepared read-only stage only")
+    mode.add_argument("--manifest-w1", action="store_true", help="inventory a prepared W1 derived stage only")
     mode.add_argument("--run-read-only", action="store_true")
+    mode.add_argument("--run-w1", action="store_true")
     parser.add_argument("--stage")
     for name in ("manifest", "supervisor", "canary", "node", "python", "bwrap"):
         parser.add_argument(f"--{name}-sha256")
     args = parser.parse_args(argv)
-    if not (args.run_read_only or args.manifest):
+    if not (args.run_read_only or args.run_w1 or args.manifest or args.manifest_w1):
         parser.print_help()
         return 0
     if not args.stage:
         parser.error("a dedicated --stage is required")
-    if args.run_read_only:
+    qual_mode = "w1" if (args.run_w1 or args.manifest_w1) else "read-only"
+    is_run = args.run_read_only or args.run_w1
+    if is_run:
         for name in ("manifest", "supervisor", "canary", "node", "python", "bwrap"):
             if not re.fullmatch(r"[0-9a-f]{64}", getattr(args, f"{name}_sha256") or ""):
                 parser.error(f"--{name}-sha256 must be an explicit SHA-256")
@@ -536,11 +702,13 @@ def main(argv=None):
         parent = stage_parent(args.stage)
         with open_directory(parent) as parent_fd:
             with descriptor("st", DIR_FLAGS, parent=parent_fd) as stage_fd:
-                before = stage_manifest(stage_fd, args.stage)
-                if args.manifest:
+                before = stage_manifest(stage_fd, args.stage, qual_mode)
+                if args.manifest or args.manifest_w1:
                     sys.stdout.buffer.write(before)
                     return 0
-                return run_read_only(args, parent, stage_fd, before, parent_fd)
+                if qual_mode == "read-only":
+                    return run_read_only(args, parent, stage_fd, before, parent_fd)
+                return run_sandbox(args, parent, stage_fd, before, parent_fd, mode="w1")
     except Refusal as error:
         failure = str(error)
     except (KeyboardInterrupt, InterruptedError):
